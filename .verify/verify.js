@@ -5218,9 +5218,6 @@ console.log('\n[64] v2.12.0 · AI 歌词（整理字幕 / 没字幕时兜底生�
   else ok('★ 开机自启：真值读系统（两种 args 都试）/ 写注册项带 --silent / 托盘失败兜底 / 默认弹窗且 migrate 不漏');
 }
 
-if (fail === 0) console.log('\n全部静态自检通过 ✅（共 69 大类检查）');
-else { console.log(`发现 ${fail} 处问题 ❌`); process.exit(1); }
-
 /* v2.12.5 Neo 抓的老 bug：定位按钮在歌单里永远失败。
    播放时 ensureCid 补的是**队列副本**的 cid，源列表（从搜索加进来的歌）cid 还是 null，
    sameTrack 严格比 cid → null ≠ 202 → 永远「这个列表里已经找不到这一首了」。
@@ -5286,3 +5283,6 @@ if (!/'ok' in d\) delete d\.ok/.test(fs.readFileSync(path.join(ROOT, 'src', 'sto
 if (/DB\.collectCovers\[track\.bvid\] = track\.cover;[\s\S]{0,120}persistLater\(\)/.test(appjs)) {
   err('封面写入还在触发 persistLater —— 应该 saveCacheSoon（写缓存自己的文件）');
 } else ok('缓存写入点改走 saveCacheSoon，不再陪主存档全量重写');
+
+if (fail === 0) console.log('\n全部静态自检通过 ✅（共 69 大类检查）');
+else { console.log(`发现 ${fail} 处问题 ❌`); process.exitCode = 1; }
