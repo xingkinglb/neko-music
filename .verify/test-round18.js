@@ -152,9 +152,8 @@ function mkDownloader(c, extra = {}) {
         });
       }),
     });
-    const t = { id: 'x' };
-    d.add([TRACK]);
-    // 让任务自己挑到同一个文件名（作者 - 标题）
+    d.adopt([{ ...TRACK, id: 'resumed', status: 'paused', targetDir: c.dir, file: name }]);
+    d.resume('resumed');
     await waitFor(() => d.list()[0] && (d.list()[0].status === 'done' || d.list()[0].status === 'failed'));
     const task = d.list()[0];
     if (seenRange !== 'bytes=100-') bad('没有带正确的 Range 头，实际：' + seenRange);
@@ -180,7 +179,8 @@ function mkDownloader(c, extra = {}) {
     const d = mkDownloader(c, {
       fetchStream: stubFetch(() => mkRes(new Uint8Array(300).fill(0x43), { contentLength: 300 })),
     });
-    d.add([TRACK]);
+    d.adopt([{ ...TRACK, id: 'resumed', status: 'paused', targetDir: c.dir, file: name }]);
+    d.resume('resumed');
     await waitFor(() => d.list()[0] && (d.list()[0].status === 'done' || d.list()[0].status === 'failed'));
     const task = d.list()[0];
     if (!task || task.status !== 'done') bad('没下完：' + (task && task.error));

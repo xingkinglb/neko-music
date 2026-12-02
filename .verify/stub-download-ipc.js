@@ -62,11 +62,15 @@ module.exports = function stubDownloadIpc(opts = {}) {
   ipcMain.handle('download:remove', (_e, ids, del) => {
     const list = Array.isArray(ids) ? ids : [ids];
     calls.remove.push([list, del]);
+    const removed = [];
     for (const id of list) {
       const i = tasks.findIndex((t) => t.id === id);
-      if (i >= 0) tasks.splice(i, 1);
+      if (i < 0) continue;
+      const [task] = tasks.splice(i, 1);
+      const bound = task.targetDir && task.file ? require('node:path').join(task.targetDir, task.file) : '';
+      removed.push({id, path:bound});
     }
-    return { ok: true, data: true };
+    return { ok: true, data: {removed, failed:[]} };
   });
   ipcMain.handle('download:clearFinished', () => {
     let removed = 0;

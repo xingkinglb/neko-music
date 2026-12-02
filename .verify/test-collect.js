@@ -106,7 +106,7 @@ app.whenReady().then(async () => {
   /* ---- 铺一份搜索结果：一条 130首合集 + 一条普通歌 + 一条"标题像合集其实只有1P" ---- */
   await evalJS(`(() => {
     searchKeyword = '测试';
-    searchResults = [
+    searchStatus = 'ready'; searchResults = [
       { bvid: '${COLLECT_BVID}', cid: null, page: 1, title: '【Hi-Res无损音质】盘点2026浅影阿130首歌曲合集', author: '皓晨音乐', cover: '', duration: 25532 },
       { bvid: '${NORMAL_BVID}', cid: null, page: 1, title: '大鱼', author: '周深', cover: '', duration: 312 },
       { bvid: '${FAKE_BVID}', cid: null, page: 1, title: '无损精选 1首', author: '测试UP', cover: '', duration: 221 },

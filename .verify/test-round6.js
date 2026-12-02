@@ -118,7 +118,7 @@ app.whenReady().then(async () => {
     DB.collectOff = {};
     DB.collectParts = {};
     searchKeyword = '测试';
-    searchResults = [${JSON.stringify(NORMAL)}, ${JSON.stringify(NORMAL2)}];
+    searchStatus = 'ready'; searchResults = [${JSON.stringify(NORMAL)}, ${JSON.stringify(NORMAL2)}];
     currentView = 'search';
     renderSearch();
     renderPlaylistSidebar();

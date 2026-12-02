@@ -26,6 +26,7 @@
 const fs = require('fs');
 const path = require('path');
 const { Readable } = require('stream');
+const { inspectFile } = require('./file-state');
 // 封面文件名的生成规则只写在 local-protocol.js 一处 —— 那边校验、这边生成，
 // 共用同一个函数才能保证"存下来的名字一定能被读出来"。
 const { safeCoverName } = require('./local-protocol.js');
@@ -62,8 +63,8 @@ function allocateName(dir, task, taken, fsx = fs) {
   const base = sanitizeName(parts.join(' - ') || task.bvid || 'audio');
 
   const used = (name) => {
-    if (taken && taken.has(name)) return true;
-    try { return fsx.existsSync(path.join(dir, name)); } catch (_) { return false; }
+    if (taken && (taken.has(name) || taken.has(name.toLowerCase()))) return true;
+    try { return fsx.existsSync(path.join(dir, name)) || fsx.existsSync(path.join(dir, name + '.part')); } catch (_) { return false; }
   };
 
   // 先按「目录长度 + 扩展名」把 base 收到不超长，再谈重名 —— 否则截断会把 " (2)" 也切掉
@@ -184,7 +185,7 @@ function createDownloader(cfg) {
   function pump() {
     let running = tasks.filter((t) => t.status === 'downloading').length;
     while (running < concurrent()) {
-      const next = tasks.find((t) => t.status === 'queued');
+      const next = tasks.find((t) => t.status === 'queued' && !removing.has(t.id));
       if (!next) break;
       running++;
       runTask(next);   // 故意不 await：它自己跑完会再调一次 pump
@@ -202,36 +203,37 @@ function createDownloader(cfg) {
     ensureTimer();
     emitChanged();
 
+    const checkAborted = () => {
+      if (rt.controller.signal.aborted) throw makeError('已暂停', 'aborted');
+    };
     let partPath = '';
     try {
-      const dir = cfg.getDir();
-      if (!dir) throw makeError('还没选下载目录', 'no-dir');
+      const dir = task.targetDir;
+      if (!dir) throw makeError('旧任务未记录原目录，请移除记录后重新下载', 'no-dir');
 
       // 目录可能在下载途中被删了/移动盘拔了 —— 早报错，别等到写文件才炸
       try {
-        if (!fsx.existsSync(dir)) throw makeError('下载目录不存在了，请在设置里重新选择', 'no-dir');
-      } catch (e) { if (e.reason) throw e; throw makeError('下载目录读不到，请在设置里重新选择', 'no-dir'); }
+        if (!fsx.existsSync(dir)) throw makeError('原下载目录暂时无法访问，请接回磁盘后重试', 'no-dir');
+      } catch (e) { if (e.reason) throw e; throw makeError('原下载目录读不到，请检查权限后重试', 'no-dir'); }
+
+      // 先落盘原目录和文件名，再创建断点。重启只续传自己绑定的 .part。
+      if (!task.file) {
+        task.file = allocateName(dir, task, takenNames(task), fsx);
+        try { cfg.onBind?.(list()); }
+        catch (error) { task.file = ''; throw error; }
+      }
+      const finalPath = path.join(dir, task.file);
+      partPath = finalPath + '.part';
+      if (fsx.existsSync(finalPath) && !fsx.existsSync(partPath)) {
+        finishAudio(task, finalPath);
+        return;
+      }
 
       const info = await cfg.getAudioUrl(task.bvid, task.cid);
+      checkAborted();
       const url = info && info.url;
       if (!url) throw makeError('这个视频没有可用的音频流', 'no-stream');
       if (info.duration) task.duration = info.duration;
-
-      // 文件名定下来就不再变（续传时还用同一个，否则会算出两个不同的名字）
-      if (!task.file) task.file = allocateName(dir, task, takenNames(task));
-      const finalPath = path.join(dir, task.file);
-      partPath = finalPath + '.part';
-
-      // 正式文件已经在、也没有 .part → 上一次其实下完了（比如崩在 rename 之后）
-      if (fsx.existsSync(finalPath) && !fsx.existsSync(partPath)) {
-        const size = safeSize(fsx, finalPath);
-        task.received = size; task.total = size; task.status = 'done';
-        task.finishedAt = now();
-        runtime.delete(task.id);
-        if (cfg.onFinish) cfg.onFinish(publicTask(task), { file: task.file, size, coverFile: task.coverFile || '', duration: task.duration || 0 });
-        emitChanged(); pump();
-        return;
-      }
 
       // 断点：.part 有多大就从哪儿接着下
       const start = fsx.existsSync(partPath) ? safeSize(fsx, partPath) : 0;
@@ -241,6 +243,7 @@ function createDownloader(cfg) {
       if (start > 0) headers.Range = `bytes=${start}-`;
 
       const res = await cfg.fetchStream(url, { headers, signal: rt.controller.signal });
+      checkAborted();
       if (!res) throw makeError('没有拿到响应', 'empty');
       if (res.status && res.status >= 400) throw makeError(`服务器返回 ${res.status}`, 'http');
 
@@ -293,25 +296,10 @@ function createDownloader(cfg) {
 
       // 下完了：原子改名。这一步之后"正式文件存在"就等于"它是完整的"。
       fsx.renameSync(partPath, finalPath);
-      const size = safeSize(fsx, finalPath);
-      task.received = size;
-      task.total = size;
-
-      // 封面：失败不算任务失败（有没有封面不影响歌能不能听）
-      let coverFile = task.coverFile || '';
-      if (cfg.saveCover !== false && task.cover && !coverFile) {
-        coverFile = await fetchCover(task, cfg);
-        task.coverFile = coverFile;
-      }
-
-      task.status = 'done';
-      task.finishedAt = now();
-      runtime.delete(task.id);
-      if (cfg.onFinish) cfg.onFinish(publicTask(task), { file: task.file, size, coverFile: coverFile || '', duration: task.duration || 0 });
-      emitChanged();
-      pump();
+      finishAudio(task, finalPath);
     } catch (err) {
-      const aborted = (runtime.get(task.id) && runtime.get(task.id).controller.signal.aborted) || err.reason === 'aborted';
+      if (runtime.get(task.id) !== rt) return;
+      const aborted = rt.controller.signal.aborted || err.reason === 'aborted';
       runtime.delete(task.id);
       if (aborted) {
         // 暂停：**保留 .part**，下次从这里接着下
@@ -327,14 +315,42 @@ function createDownloader(cfg) {
     }
   }
 
+  function finishAudio(task, finalPath) {
+    const size = safeSize(fsx, finalPath);
+    task.received = size;
+    task.total = size;
+    task.status = 'done';
+    task.finishedAt = now();
+    runtime.delete(task.id);
+    emitChanged();
+    pump();
+    const announce = (coverFile) => {
+      if (find(task.id) !== task || task.status !== 'done') return;
+      task.coverFile = coverFile;
+      cfg.onFinish?.(publicTask(task), { file: task.file, size, coverFile, duration: task.duration || 0 });
+    };
+    if (cfg.saveCover !== false && task.cover && !task.coverFile) {
+      fetchCover(task, cfg).then(announce);
+    } else announce(task.coverFile || '');
+  }
+
   function safeSize(fsx, p) {
     try { return fsx.statSync(p).size; } catch (_) { return 0; }
+  }
+
+  function directoryIdentity(dir) {
+    let resolved = path.resolve(dir);
+    try { resolved = fsx.realpathSync(resolved); } catch (_) {}
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
   }
 
   /** 本批次里其它任务已经占掉的文件名（磁盘上还没有，但也不能再抢） */
   function takenNames(except) {
     const s = new Set();
-    for (const t of tasks) if (t !== except && t.file) s.add(t.file);
+    const dir = directoryIdentity(except.targetDir);
+    for (const t of tasks) {
+      if (t !== except && t.file && t.targetDir && directoryIdentity(t.targetDir) === dir) s.add(t.file.toLowerCase());
+    }
     return s;
   }
 
@@ -370,7 +386,8 @@ function createDownloader(cfg) {
    */
   function add(tracks, opts = {}) {
     const list_ = Array.isArray(tracks) ? tracks : [tracks];
-    if (!cfg.getDir()) return { added: 0, skipped: 0, needDir: true, duplicates: 0 };
+    const dir = cfg.getDir();
+    if (!dir) return { added: 0, skipped: 0, needDir: true, duplicates: 0 };
 
     let added = 0, skipped = 0, duplicates = 0;
     for (const t of list_) {
@@ -384,12 +401,14 @@ function createDownloader(cfg) {
       // 本地库里已经有了 → 按设置跳过
       if (cfg.skipExisting !== false && cfg.isDownloaded && cfg.isDownloaded(key)) { skipped++; continue; }
       // 已下完的任务也算"有了"（本地库可能被用户清过，但文件还在）
-      const doneTask = tasks.find((x) => x.key === key && x.status === 'done');
+      const doneTask = tasks.find((x) => x.key === key && x.status === 'done' && x.targetDir && x.file &&
+        inspectFile(path.join(x.targetDir, x.file), fsx).state !== 'missing');
       if (cfg.skipExisting !== false && doneTask) { skipped++; continue; }
 
       const task = {
         id: `dl_${now().toString(36)}${(seq++).toString(36)}`,
         key,
+        targetDir: path.resolve(dir),
         bvid: t.bvid,
         cid: t.cid,
         page: t.page || 1,
@@ -442,7 +461,7 @@ function createDownloader(cfg) {
   /** 继续 / 重试：都是重新排队，区别只在清不清 error */
   function requeue(id, clearError) {
     const t = find(id); if (!t) return false;
-    if (t.status === 'downloading') return false;
+    if (t.status === 'downloading' || removing.has(id)) return false;
     if (clearError) { t.error = ''; t.reason = ''; }
     t.status = 'queued';
     emitChanged();
@@ -452,46 +471,43 @@ function createDownloader(cfg) {
   const resume = (id) => requeue(id, false);
   const retry = (id) => requeue(id, true);
 
-  /** 取消：中断 + 删掉 .part + 移除任务（不留痕迹，跟"删除"不是一回事） */
-  function cancel(id) {
-    const t = find(id); if (!t) return false;
-    const rt = runtime.get(t.id);
-    if (rt) abortRuntime(rt);
-    const dir = cfg.getDir();
-    if (dir && t.file) {
-      try { const p = path.join(dir, t.file + '.part'); if (fsx.existsSync(p)) fsx.unlinkSync(p); } catch (_) {}
-    }
-    const i = tasks.indexOf(t);
-    if (i >= 0) tasks.splice(i, 1);
-    runtime.delete(id);
-    emitChanged();
-    pump();
-    return true;
-  }
+  const removing = new Set();
 
-  /**
-   * 删除任务记录。deleteFile=true 才动磁盘上的文件。
-   * ★ 默认不删文件 —— 误删一首下载好的歌，比在列表里多留一条记录难受得多。
-   */
-  function remove(id, deleteFile) {
-    const t = find(id); if (!t) return false;
-    const rt = runtime.get(t.id);
-    if (rt) abortRuntime(rt);
-    if (deleteFile) {
-      const dir = cfg.getDir();
-      if (dir && t.file) {
-        for (const p of [path.join(dir, t.file), path.join(dir, t.file + '.part')]) {
-          try { if (fsx.existsSync(p)) fsx.unlinkSync(p); } catch (_) {}
+  /** 取消只删断点。删除任务时按用户的选择处理两个绑定文件。 */
+  async function discard(id, deleteFile, cancelOnly) {
+    const task = find(id);
+    if (!task || removing.has(id)) return null;
+    removing.add(id);
+    try {
+      const rt = runtime.get(id);
+      if (rt) {
+        const closed = rt.ws && !rt.ws.closed && new Promise(resolve => rt.ws.once('close', resolve));
+        abortRuntime(rt);
+        if (closed) await closed;
+      }
+      const full = task.targetDir && task.file ? path.join(task.targetDir, task.file) : '';
+      if (deleteFile && full) {
+        const part = full + '.part';
+        for (const filename of cancelOnly ? [part] : [part, full]) {
+          try { fsx.unlinkSync(filename); }
+          catch (error) {
+            if (error.code !== 'ENOENT' || !fsx.existsSync(task.targetDir)) {
+              throw new Error('无法删除原下载目录的文件：' + error.message);
+            }
+          }
         }
       }
+      tasks.splice(tasks.indexOf(task), 1);
+      runtime.delete(id);
+      emitChanged();
+      pump();
+      return {id, path:full};
+    } finally {
+      removing.delete(id);
     }
-    const i = tasks.indexOf(t);
-    if (i >= 0) tasks.splice(i, 1);
-    runtime.delete(id);
-    emitChanged();
-    pump();
-    return true;
   }
+  function cancel(id) { return discard(id, true, true); }
+  function remove(id, deleteFile) { return discard(id, deleteFile, false); }
 
   /** 清掉所有「已完成」的记录（不动文件，也不动本地库） */
   function clearFinished() {
@@ -510,6 +526,9 @@ function createDownloader(cfg) {
     for (const t of saved) {
       if (!t || !t.id) continue;
       const copy = Object.assign({}, t);
+      const validDir = typeof copy.targetDir === 'string' && path.isAbsolute(copy.targetDir);
+      const validName = !copy.file || (typeof copy.file === 'string' && path.basename(copy.file) === copy.file && /\.m4a$/i.test(copy.file));
+      if (!validDir || !validName) copy.targetDir = null;
       if (copy.status === 'downloading') copy.status = 'paused';
       if (copy.status === 'queued') copy.status = 'paused';   // 重启后不自动开跑，避免一开机就一堆请求
       copy.speed = 0;

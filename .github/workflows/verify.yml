@@ -82,3 +82,13 @@ jobs:
       # 写在 src/ 里就是"用户一开软件就崩"。这条放最后：它能解释上面某一步为什么会崩。
       - name: Node 版本兼容（Iterator Helpers）
         run: node .verify/check-node-compat.js
+
+      - name: 下载路径、存档保护与播放行为回归
+        run: |
+          node .verify/check-download-paths.js
+          node .verify/test-round18.js
+          node .verify/check-archive-store.js
+          node .verify/check-offline-library.js
+          node .verify/check-search-order.js
+          node .verify/check-stats-parts.js
+          node .verify/check-shuffle.js

@@ -239,9 +239,13 @@ function cleanPlayError(err) {
  *  它会以 AbortError 拒绝 —— 没人接就变成一条"未处理的 promise 拒绝"，控制台一片红。
  *  这里只把"被打断"吞掉（那是正常操作，不是故障），其它错误照旧打日志。 */
 function safePlay() {
+  const attempt = queuePlay?.hasSource ? queuePlay : null;
+  const track = queue.tracks[queue.index];
   const p = audio.play();
-  if (p && typeof p.catch === 'function') {
-    p.catch((e) => { if (!isPlayInterrupted(e)) console.error('播放出错', e); });
+  if (p && typeof p.then === 'function') {
+    p.then(() => recordQueueStart(attempt, track), (e) => {
+      if (!isPlayInterrupted(e)) console.error('播放出错', e);
+    });
   }
 }
 
@@ -358,8 +362,9 @@ async function onStartGuardTimeout(seq) {
   // 重试过还不出声 → 换下一首，别让用户对着一个哑巴播放器干等
   if (queue.tracks.length > 1) {
     toast('这一首的音频流连不上，换下一首');
-    next(1);
+    skipFailedTrack(seq);
   } else {
+    if (playMode === 'shuffle') skipFailedTrack(seq);
     toast('这一首的音频流连不上，稍后再试');
   }
 }
@@ -441,7 +446,7 @@ async function refreshAudioUrl(seq, reason, atSec) {
     // 自愈失败就换下一首，别让用户对着一个卡死的播放器干等
     if (seq === playSeq && queue.tracks.length > 1) {
       toast('这一首播放中断了，换下一首');
-      setTimeout(() => { if (seq === playSeq) next(1); }, 600);
+      skipFailedTrack(seq, 600);
     }
     return false;
   } finally {
@@ -554,10 +559,23 @@ function saveCacheSoon() {
  *   ★ v2.13.0：快照用 strippedArchive() —— 剥掉已拆去 cache-collect.json 的两项，
  *     主存档从 7.49MB 瘦到几百 KB，连 JSON 序列化的耗时都省了一大半。 */
 let lastSaveErrorAt = 0;
-async function persist() {
+let archiveWrites = Promise.resolve();
+let importingArchive = false;
+function persist(newPlaylist = null) {
+  // 轮到这次写入时再拍快照，避免后续保存覆盖已提交的导入。
+  const write = archiveWrites.then(() => writeArchive(newPlaylist));
+  archiveWrites = write;
+  return write;
+}
+
+async function writeArchive(newPlaylist) {
   try {
-    const snapshot = JSON.parse(JSON.stringify(strippedArchive()));
+    const data = strippedArchive();
+    if (newPlaylist) data.playlists = [...data.playlists, newPlaylist];
+    const snapshot = JSON.parse(JSON.stringify(data));
+    importingArchive = !!newPlaylist;
     await api('saveData', snapshot);
+    if (newPlaylist) DB.playlists.push(newPlaylist);
     return true;
   } catch (e) {
     console.error('保存失败', e);
@@ -567,6 +585,8 @@ async function persist() {
       toast('本机保存失败：' + (e.message || '请检查应用数据目录权限'));
     }
     return false;
+  } finally {
+    importingArchive = false;
   }
 }
 
@@ -1219,96 +1239,120 @@ const PLAY_MODES = [
 ];
 let playMode = 'list';
 
-/* ---------------- 随机播放：洗牌顺序（v2.12.4） ----------------
-   ★ 为什么不能"每次随机挑一首"
-     原来是 `i = Math.floor(Math.random() * n)`，每首独立随机、**有放回**。
-     队列 1000 首时，两小时内听到大量重复是**数学必然** —— 生日悖论：
-     23 次里至少撞一次的概率就过半，跑到 50 次几乎必撞。用户的体感就是"随机根本不准"。
+/* 独立于曲目键的队列条目标识：同曲重复入队、补齐 cid 或重排，身份都不变。 */
+let shuffleQueueTracks = null;
+let shuffleIds = [];               // 与队列显示顺序对齐，只存内存
+let shufflePending = [];
+const shuffleRecent = [];        // 最近成功开播的歌曲键
+const SHUFFLE_RECENT_MAX = 12;
+const SHUFFLE_HISTORY_MAX = 100;
+let shuffleHistory = [];
+let shuffleCursor = -1;
+let queuePlay = null;
 
-   ★ 现在改成洗牌（不放回）
-     进随机模式时把整个队列打乱一次，按这个顺序一路播下去 —— **一轮之内绝不重复**，
-     播完一轮才重新洗。网易云 / Spotify 都是这么做的。
-
-   ★ 再叠一层"最近播过的"
-     换轮重洗时，把刚听过的那批挪到新顺序的后面，
-     避免出现「上一轮的末尾 = 这一轮的开头」这种最扎眼的重复。
-
-   ★ shuffleOrder 存的是**下标**不是曲目对象
-     队列增删后下标会变，所以每次用之前都要核对长度（见 ensureShuffle），对不上就重洗。
-   ------------------------------------------------------------ */
-let shuffleOrder = [];       // 队列下标的一种排列
-const shuffleRecent = [];    // 最近播过的 selKey（FIFO）
-const SHUFFLE_RECENT_MAX = 300;
-
-/** 洗一次牌。
- *  startIdx：会被钉在第一位（手动点歌 / 刚切到随机时正在播的那首）。
- *  avoidFirst：绝不能落在第一位的那个下标（换轮重洗时传"刚播完的那首"）。
- *  ★ avoidFirst 为什么单独一个参数而不是靠 shuffleRecent：
- *    队列比 recent 窗口（300）还小的时候，"把刚听过的往后挪"会把整个队列都盖住，
- *    等于没做 —— 2 首歌的队列一轮播完重洗，第一首可能还是刚播完的那首，
- *    听起来就是「随机模式下按下一首，还在放同一首」（test-round6 抓出来的）。 */
-function reshuffle(startIdx = -1, avoidFirst = -1) {
-  const n = queue.tracks.length;
-  shuffleOrder = [];
-  if (!n) return;
-
-  const idx = [];
-  for (let i = 0; i < n; i++) idx.push(i);
-  // Fisher-Yates
-  for (let i = n - 1; i > 0; i--) {
+function shuffleArray(items) {
+  for (let i = items.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    const t = idx[i]; idx[i] = idx[j]; idx[j] = t;
+    [items[i], items[j]] = [items[j], items[i]];
   }
-
-  // 起始曲目钉在最前：切到随机时不该"下一首"先跳走
-  const pinned = startIdx >= 0 && startIdx < n;
-  if (pinned) {
-    const at = idx.indexOf(startIdx);
-    if (at > 0) { idx.splice(at, 1); idx.unshift(startIdx); }
-  }
-
-  // 把"最近听过的"往后挪：新一轮的开头尽量都是没听过的
-  const recent = new Set(shuffleRecent);
-  let p = pinned ? 1 : 0;
-  for (let i = p; i < n; i++) {
-    if (!recent.has(selKey(queue.tracks[idx[i]]))) {
-      if (i !== p) { const t = idx[p]; idx[p] = idx[i]; idx[i] = t; }
-      p++;
-    }
-  }
-
-  // 最后兜一层：avoidFirst 不许在第一位。
-  // 放在 recent 挪动**之后** —— 正因为那个挪动在小队列里会失效，这里才需要兜底。
-  if (avoidFirst >= 0 && avoidFirst < n && idx[0] === avoidFirst && n > 1) {
-    const j = 1 + Math.floor(Math.random() * (n - 1));
-    const t = idx[0]; idx[0] = idx[j]; idx[j] = t;
-  }
-
-  shuffleOrder = idx;
+  return items;
 }
 
-/** 队列长度和洗牌表对不上（刚启动 / 加删过歌）→ 重洗，当前这首钉首位 */
-function ensureShuffle() {
-  if (shuffleOrder.length === queue.tracks.length && shuffleOrder.length) return;
-  reshuffle(queue.index);
+function startShuffleRound(pinned, { avoidRecent = false, failed = null } = {}) {
+  const ids = shuffleArray(shuffleIds.filter(id => id !== pinned && !failed?.has(id)));
+  if (!avoidRecent || ids.length < 2) { shufflePending = ids; return; }
+
+  const keys = new Map(shuffleIds.map((id, index) => [id, selKey(queue.tracks[index])]));
+  const distinct = new Set(ids.map(id => keys.get(id))).size;
+  const recent = new Set(shuffleRecent.slice(-Math.min(SHUFFLE_RECENT_MAX, Math.ceil(distinct / 3))));
+  // 稳定排序：只把近期歌曲移到后面，组内保留 Fisher–Yates 洗出的顺序。
+  ids.sort((a, b) => Number(recent.has(keys.get(a))) - Number(recent.has(keys.get(b))));
+  const current = keys.get(shuffleIds[queue.index]);
+  const tail = shuffleRecent.at(-1) || current;
+  const different = ids.findIndex(id => keys.get(id) !== tail);
+  if (different > 0) ids.unshift(ids.splice(different, 1)[0]);
+  shufflePending = ids;
 }
 
-/** 记一笔"这首播过了"。只留最近 SHUFFLE_RECENT_MAX 个，超了丢最老的。 */
-function noteShufflePlay(track) {
+function ensureShuffleQueue() {
+  if (shuffleQueueTracks === queue.tracks) return;
+  shuffleQueueTracks = queue.tracks;
+  shuffleIds = queue.tracks.map(() => Symbol());
+  shuffleHistory = [];
+  shuffleCursor = -1;
+  startShuffleRound(shuffleIds[queue.index]);
+}
+
+function takeShuffleTurn(id) {
+  const index = shufflePending.indexOf(id);
+  if (index < 0) return null;
+  shufflePending.splice(index, 1);
+  return shufflePending;
+}
+
+function releaseShuffleTurn(attempt) {
+  if (attempt && !attempt.started && !attempt.failed && attempt.round === shufflePending
+      && shuffleIds.includes(attempt.id)) {
+    shufflePending.push(attempt.id);
+    attempt.round = null;
+  }
+}
+
+function recordQueueStart(attempt, track) {
+  if (!attempt || attempt.seq !== playSeq || attempt.failed || attempt.started) return;
+  attempt.started = true;
+  attempt.failedIds = null;
+  takeShuffleTurn(attempt.id);
+  // 在所有播放模式记录成功开播，切到随机时也能按实际顺序回退。
+  const historyIndex = shuffleHistory.indexOf(attempt.historyEntry);
+  if (historyIndex >= 0) shuffleCursor = historyIndex;
+  else if (shuffleHistory[shuffleCursor]?.id !== attempt.id) {
+    shuffleHistory.length = shuffleCursor + 1;
+    shuffleHistory.push({ id: attempt.id });
+    if (shuffleHistory.length > SHUFFLE_HISTORY_MAX) shuffleHistory.shift();
+    shuffleCursor = shuffleHistory.length - 1;
+  }
   const key = selKey(track);
-  if (!key) return;
-  const at = shuffleRecent.indexOf(key);
-  // 又听了一次就挪到最新，别让它在"最近"里留两份（否则先被丢掉的其实是它自己）
-  if (at >= 0) shuffleRecent.splice(at, 1);
-  shuffleRecent.push(key);
-  while (shuffleRecent.length > SHUFFLE_RECENT_MAX) shuffleRecent.shift();
+  if (key) {
+    const at = shuffleRecent.indexOf(key);
+    if (at >= 0) shuffleRecent.splice(at, 1);
+    shuffleRecent.push(key);
+    if (shuffleRecent.length > SHUFFLE_RECENT_MAX) shuffleRecent.shift();
+  }
 }
 
-/**
- * 播放顺序栈：记"刚才播的是队列里第几个"。
- * 随机模式下"上一首"就靠它回退到真正听过的那首（不然随机模式里的上一首没有意义）。
- */
-let playStack = [];
+function removeShuffleEntry(id) {
+  takeShuffleTurn(id);
+  // 先数游标前保留的记录，再删除该条目的所有历史记录。
+  const beforeCursor = shuffleHistory.slice(0, shuffleCursor + 1).filter((entry) => entry.id !== id);
+  shuffleHistory = shuffleHistory.filter((entry) => entry.id !== id);
+  shuffleCursor = beforeCursor.length - 1;
+}
+
+function skipFailedTrack(seq, delay = 0) {
+  if (seq !== playSeq) return;
+  if (playMode !== 'shuffle') {
+    if (queue.tracks.length <= 1) return;
+    if (delay) setTimeout(() => { if (seq === playSeq) next(1); }, delay);
+    else next(1);
+    return;
+  }
+  const attempt = queuePlay;
+  if (!attempt || attempt.seq !== seq || attempt.failed) return;
+  attempt.failed = true;
+  takeShuffleTurn(attempt.id);
+  // 同一条自动跳转链即使跨轮，也不会再次尝试已经失败的条目。
+  const failed = attempt.failedIds || new Set();
+  failed.add(attempt.id);
+  const advance = () => {
+    if (seq !== playSeq) return;
+    if (playMode !== 'shuffle') {
+      if (queue.tracks.length > 1) next(1);
+    } else if (!nextShuffle(failed)) audio.pause();
+  };
+  if (delay) setTimeout(advance, delay);
+  else advance();
+}
 
 /** 设置播放模式并刷新按钮外观（save=true 时写进存档，下次打开还是这个模式） */
 function setPlayMode(id, save) {
@@ -1317,9 +1361,11 @@ function setPlayMode(id, save) {
   playMode = m.id;
 
   // ★ 刚切到随机：立刻以正在播的这首为起点洗一次。
-  //   不洗也能跑（next() 里有 ensureShuffle 兜底），但在这里洗更明确 ——
-  //   用户按下"随机"的瞬间顺序就定了，不会等到第一次切歌才洗。
-  if (changed && m.id === 'shuffle') reshuffle(queue.index);
+  //   当前曲目视为起点，其他条目进入待播表。
+  if (changed && m.id === 'shuffle') {
+    if (shuffleQueueTracks !== queue.tracks) ensureShuffleQueue();
+    else startShuffleRound(shuffleIds[queue.index]);
+  }
 
   const btn = $('btnMode');
   if (btn) {
@@ -1464,6 +1510,8 @@ function statsEntry(track) {
   const lp = track.localPath || '';
   return {
     key: lp ? 'l:' + lp : `${track.bvid || ''}|${track.cid || 0}`,
+    cid: track.cid || 0,
+    page: track.page || 0,
     bvid: track.bvid || '',
     // ★ v2.13.1：本地歌必须带上路径 —— 统计表里只存 key（'l:路径'）的话，
     //   榜单要想还原成"可播的 track"还得把 key 拆开反推，不如直接存一份路径。
@@ -1534,11 +1582,17 @@ function tickListen() {
 /**
  * 播放队列里的第 index 首
  */
-async function playAt(index) {
+async function playAt(index, historyEntry = null, failedIds = null) {
   if (index < 0 || index >= queue.tracks.length) return;
+  ensureShuffleQueue();
   // 领一个序号：本次播放的唯一身份。中途用户换了歌（又调了一次 playAt），
   // 序号就会变，本次剩下的 await 回来时一律直接放弃（见 playSeq 的注释）。
   const seq = ++playSeq;
+  const id = shuffleIds[index];
+  // 被手动切歌打断、还没开播的条目仍有机会在本轮播放。
+  releaseShuffleTurn(queuePlay);
+  const attempt = { seq, id, historyEntry, failedIds, round: takeShuffleTurn(id) };
+  queuePlay = attempt;
   queue.index = index;
   const track = queue.tracks[index];
   // ★ v2.13.0：换歌先把上一首的收听时长结算掉，再开始统计这一首。
@@ -1546,9 +1600,6 @@ async function playAt(index) {
   //   都不该让上一首的时长白白丢掉。
   settleListen();
   beginListen(track);
-  // ★ 不管当前是什么模式都记一笔「最近播过」——
-  //   从列表模式切到随机时，这份历史才有东西可用（否则要等播满 300 首才准）。
-  noteShufflePlay(track);
   // 记住"现在停在哪首"。防抖在里面，连点下一首不会把磁盘写爆。
   saveQueueSoon();
   // ★ v2.8.0 修订：换歌先把上一首的"到期刷新"定时器和自愈冷却清掉 ——
@@ -1590,6 +1641,7 @@ async function playAt(index) {
       myLocalSrc = 'local://get?p=' + encodeURIComponent(track.localPath);
       audio.src = myLocalSrc;
       lastSetSrc = myLocalSrc;
+      attempt.hasSource = true;
       audio.volume = (DB.settings.volume ?? 80) / 100;
       applySpeed();   // ★ v2.13.0：换 src 会把 playbackRate 打回 1，必须重设（本地歌这条也一样）
 
@@ -1613,11 +1665,15 @@ async function playAt(index) {
       try {
         await audio.play();
       } catch (playErr) {
-        if (isPlayInterrupted(playErr) || (myLocalSrc && lastSetSrc !== myLocalSrc)) return;
+        if (isPlayInterrupted(playErr) || (myLocalSrc && lastSetSrc !== myLocalSrc)) {
+          if (seq === playSeq) releaseShuffleTurn(attempt);
+          return;
+        }
         throw playErr;
       }
-      if (seq !== playSeq) return;   // 播放期间被切走 → 不记历史、不刷界面
+      if (seq !== playSeq || attempt.failed) return;
       endStartWait(seq);
+      recordQueueStart(attempt, track);
 
       // ★ v2.13.0：这里**不再**写播放历史 —— 改成"听够了才写"（见 tickListen / commitListen）。
       //   只记 lastTrack：播放条、下载按钮要靠它显示当前这首，那和"听没听过"是两回事。
@@ -1631,9 +1687,7 @@ async function playAt(index) {
       // 本地文件找不到了（被挪走/删掉）→ 提示更具体，并顺手标记失效
       toast('本地文件打不开了：' + cleanPlayError(err));
       markLocalMissing(track.localPath);
-      if (queue.tracks.length > 1) {
-        setTimeout(() => { if (seq === playSeq) next(1); }, 900);
-      }
+      skipFailedTrack(seq, 900);
     }
     return;
   }
@@ -1667,6 +1721,7 @@ async function playAt(index) {
     audio.src = info.url;
     lastSetSrc = info.url;
     mySrc = info.url;
+    attempt.hasSource = true;
     audio.volume = (DB.settings.volume ?? 80) / 100;
     applySpeed();   // ★ v2.13.0：同上 —— 换 src 后 playbackRate 会回到 1，这里是"倍速切歌失效"的根因
     // ★ v2.8.0 修订：挂一个"到期前主动刷新"的定时器（预防式，见 armDeadlineTimer）
@@ -1687,11 +1742,15 @@ async function playAt(index) {
       //   于是你明明已经听到歌在唱，却冒出一句吓人的"播放失败"，还可能莫名跳歌。
       //   两道闸门一起用：① 消息像"被打断"；② 我们**确实设过地址、而它已经被换掉**（不依赖消息文字）。
       //   注意 mySrc 为空表示"还没走到设地址那一步"（比如取地址就失败了），那种不算过期。
-      if (isPlayInterrupted(playErr) || (mySrc && lastSetSrc !== mySrc)) return;
+      if (isPlayInterrupted(playErr) || (mySrc && lastSetSrc !== mySrc)) {
+        if (seq === playSeq) releaseShuffleTurn(attempt);
+        return;
+      }
       throw playErr;
     }
-    if (seq !== playSeq) return;   // 播放期间被切走 → 不记历史、不刷界面
+    if (seq !== playSeq || attempt.failed) return;
     endStartWait(seq);
+    recordQueueStart(attempt, track);
 
     // ★ v2.13.0：播放历史改由"听够了"触发（tickListen → commitListen），
     //   这里只记 lastTrack。以前在这里直接 push 历史，等于"点一下就听过"，
@@ -1708,20 +1767,36 @@ async function playAt(index) {
     console.error('[播放失败]', (track && track.title) || '', err);
     toast('播放失败：' + cleanPlayError(err));
     // 自动跳下一首，避免卡死在这一首（同样只在"还是当前这一次播放"时才跳）
-    if (queue.tracks.length > 1) {
-      setTimeout(() => { if (seq === playSeq) next(1); }, 900);
-    }
+    skipFailedTrack(seq, 900);
   }
 }
 
-/** 切到队列里的第 index 首，并把"刚才那首"记进顺序栈（随机模式的"上一首"要用） */
+/** 手动切到队列中的一首。 */
 function goTo(index) {
-  if (index < 0 || index >= queue.tracks.length) return;
-  if (index !== queue.index && queue.index >= 0) {
-    playStack.push(queue.index);
-    if (playStack.length > 100) playStack.shift();
+  return playAt(index);
+}
+
+function nextShuffle(failed = null) {
+  ensureShuffleQueue();
+  if (!shuffleIds.length) return false;
+  const loading = queuePlay?.seq === playSeq && !queuePlay.started && !queuePlay.failed ? queuePlay : null;
+  // 开播前先按正在加载的历史位置导航，成功开播后才提交游标。
+  const loadingIndex = loading ? shuffleHistory.indexOf(loading.historyEntry) : -1;
+  const cursor = loadingIndex >= 0 ? loadingIndex : shuffleCursor;
+  const forward = !failed && shuffleHistory[cursor + 1];
+  if (forward) {
+    playAt(shuffleIds.indexOf(forward.id), forward);
+    return true;
   }
-  playAt(index);
+  if (!shufflePending.length) {
+    // 本轮最后一个条目还没开播或失败，不能提前换轮。
+    if (loading?.round === shufflePending) return false;
+    startShuffleRound(null, { avoidRecent: true, failed });
+  }
+  const id = shufflePending[0];
+  if (!id) return false;
+  playAt(shuffleIds.indexOf(id), null, failed);
+  return true;
 }
 
 /** 顺序播放走到最后一首：停下（不绕回第一首） */
@@ -1735,23 +1810,8 @@ function next(step) {
   const n = queue.tracks.length;
   if (!n) return;
 
-  // 随机播放：按洗牌顺序往下走，**一轮之内绝不重复**（详见 reshuffle 那段说明）。
-  // ★ 不再是"每次 Math.random 挑一首"—— 那是有放回的独立随机，队列一大短期必然重复。
   if (playMode === 'shuffle' && step > 0) {
-    if (n === 1) { playAt(0); return; }
-    ensureShuffle();
-    let at = shuffleOrder.indexOf(queue.index);
-    // 当前这首不在表里（刚加进来的新歌 / 表是旧的）→ 以它为起点重洗
-    if (at < 0) { reshuffle(queue.index); at = 0; }
-    at += 1;
-    if (at >= n) {
-      // 一轮播完 → 重新洗。
-      // ★ 不钉当前曲目（它已经听过了），但传 avoidFirst ——
-      //   新一轮的第一首绝不能又是刚播完的这首（小队列时尤其容易撞，见 reshuffle 注释）。
-      reshuffle(-1, queue.index);
-      at = 0;
-    }
-    goTo(shuffleOrder[at]);
+    nextShuffle();
     return;
   }
 
@@ -1772,10 +1832,12 @@ function next(step) {
 /** 「上一首」：随机模式按真正听过的顺序回退，其它模式按队列位置回退 */
 function prevTrack() {
   if (playMode === 'shuffle') {
-    while (playStack.length) {
-      const i = playStack.pop();
-      if (queue.tracks[i]) { playAt(i); return; }
-    }
+    ensureShuffleQueue();
+    const current = shuffleHistory[shuffleCursor];
+    const at = current?.id === shuffleIds[queue.index] ? shuffleCursor - 1 : shuffleCursor;
+    const entry = shuffleHistory[at];
+    if (entry) playAt(shuffleIds.indexOf(entry.id), entry);
+    return;
   }
   next(-1);
 }
@@ -1792,11 +1854,7 @@ function prevTrack() {
 function playTracks(tracks, startIndex = 0, name = '', source = null) {
   if (!tracks || !tracks.length) return false;
   queue = { tracks: tracks.slice(), index: -1, name, source };
-  playStack = [];
-  // 换了一整套队列 = 换了一副牌：立刻重洗，并把起点钉在第一位。
-  // 不在这里洗的话，第一次按"下一首"才触发 ensureShuffle —— 行为一样，
-  // 但那时候 queue.index 已经变了，钉首位就会钉错人。
-  reshuffle(Math.max(0, startIndex));
+  ensureShuffleQueue();
   playAt(Math.max(0, startIndex));
   return true;
 }
@@ -2551,13 +2609,12 @@ function bindCollect() {
  * @returns {string[]} 每一行一段 HTML
  */
 function queueRowsHTML(filter) {
-  const cur = queue.tracks[queue.index];
   const q = (filter || '').trim().toLowerCase();
   return queue.tracks
     .map((t, i) => ({ t, i }))
     .filter(({ t, i }) => !q || (t.title || '').toLowerCase().includes(q) || String(i + 1) === q)
     .map(({ t, i }) => `
-        <div class="collect-row ${sameTrack(t, cur) ? 'on' : ''}" data-qi="${i}">
+        <div class="collect-row ${i === queue.index ? 'on' : ''}" data-qi="${i}">
           <span class="cn">${i + 1}</span>
           <span class="ct" title="${esc(t.title)}">${esc(t.title)}</span>
           <span class="cd">${fmtTime(t.duration)}</span>
@@ -2740,12 +2797,19 @@ function locateCurrentTrack() {
 /** 从队列里拿掉一首。拿掉的正是"正在播"那首时，接着播原来位置的下一首 */
 function removeFromQueue(i) {
   if (i < 0 || i >= queue.tracks.length) return;
+  ensureShuffleQueue();
+  const [id] = shuffleIds.splice(i, 1);
   queue.tracks.splice(i, 1);
+  removeShuffleEntry(id);
   if (queue.index > i) {
     queue.index -= 1;
   } else if (queue.index === i) {
-    if (!queue.tracks.length) queue.index = -1;
-    else { queue.index = Math.min(i, queue.tracks.length - 1); playAt(queue.index); }
+    queue.index = -1;
+    if (!queue.tracks.length) {
+      ++playSeq;
+      endStartWait();
+    } else if (playMode === 'shuffle') nextShuffle();
+    else playAt(Math.min(i, queue.tracks.length - 1));
   }
   renderQueueList($('queueSearch').value);
   renderAll();
@@ -2770,7 +2834,7 @@ function bindQueue() {
     const rm = e.target.closest('[data-qact="remove"]');
     if (rm) { removeFromQueue(Number(rm.dataset.qi)); return; }
     const row = e.target.closest('.collect-row');
-    if (row) goTo(Number(row.dataset.qi));   // 走 goTo：随机模式的"上一首"才回得去
+    if (row) goTo(Number(row.dataset.qi));
   });
 
   /* 队列专属的定位（v2.12.5，Neo 要的）：只在抽屉里滚到正在播的那行、闪一下，
@@ -2789,15 +2853,14 @@ function bindQueue() {
   $('btnQueueShuffle').addEventListener('click', () => {
     if (queue.tracks.length < 2) { toast('队列里的歌太少，不用打乱'); return; }
     // 注意：这里只是把"队列摆放顺序"打乱一次，跟播放模式里的"随机播放"不是一回事
-    const cur = queue.tracks[queue.index];
-    for (let i = queue.tracks.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [queue.tracks[i], queue.tracks[j]] = [queue.tracks[j], queue.tracks[i]];
-    }
-    queue.index = cur ? queue.tracks.indexOf(cur) : -1;
-    playStack = [];
-    // 队列的排列整个变了，洗牌表里的下标全部失效 —— 当场重洗，别留一张错位的表
-    reshuffle(queue.index);
+    ensureShuffleQueue();
+    const currentId = shuffleIds[queue.index];
+    const entries = shuffleArray(queue.tracks.map((track, index) => ({ track, id: shuffleIds[index] })));
+    entries.forEach(({ track, id }, index) => {
+      queue.tracks[index] = track;
+      shuffleIds[index] = id;
+    });
+    queue.index = shuffleIds.indexOf(currentId);
     renderQueueList($('queueSearch').value);
     renderAll();
     saveQueueSoon();   // 队列顺序变了，也要记下来
@@ -2809,6 +2872,9 @@ function bindQueue() {
     queue.tracks = [];
     queue.index = -1;
     queue.name = '';
+    ++playSeq;
+    endStartWait();
+    ensureShuffleQueue();
     renderQueueList('');
     renderAll();
     saveQueueSoon();   // 存的是空队列 → 主进程那边会把 queue.json 删掉
@@ -3265,6 +3331,9 @@ function renderUp() {
 let searchResults = [];
 let searchKeyword = '';
 let searchPage = 1;
+let searchRequest = 0;
+let searchStatus = 'idle';
+let searchError = '';
 let discoveryResults = [];
 let discoveryLoading = false;
 let discoveryError = '';
@@ -3301,7 +3370,7 @@ function saveDiscoveryCfg(cfg) {
 }
 
 async function renderSearch() {
-  if (!searchResults.length) {
+  if (searchStatus === 'idle') {
     content().innerHTML = `<div class="empty">
       <div class="big">${ic('i-search')}</div>
       <div class="msg">输入关键词，去 B 站找歌吧</div>
@@ -3310,12 +3379,21 @@ async function renderSearch() {
     return;
   }
   const ranked = DB.settings.searchRank !== false;
+  const hasResults = searchStatus === 'ready' && searchResults.length > 0;
+  let body;
+  if (searchStatus === 'loading') {
+    body = `<div class="loading-block"><div class="spinner"></div>正在 B 站搜索…</div>`;
+  } else if (searchStatus === 'error') {
+    body = `<div class="err">搜索失败：${esc(searchError)}</div>`;
+  } else {
+    body = hasResults ? trackListHTML(searchResults, { detail: true }) : `<div class="empty">本页没有搜索结果</div>`;
+  }
   content().innerHTML = `
     <div class="block-head">
       <div>
         <div class="block-title">“${esc(searchKeyword)}” 的搜索结果</div>
         <div class="block-sub">
-          第 ${searchPage} 页 · 共 ${searchResults.length} 条 ·
+          第 ${searchPage} 页${searchStatus === 'ready' ? ` · 共 ${searchResults.length} 条` : ''} ·
           <button class="rank-toggle${ranked ? ' on' : ''}" id="btnRankToggle"
                   title="${ranked ? '当前按「标题相关度 + 时长合理性」重排，点一下换回 B 站原序' : '当前是 B 站原序（长合集容易压过原曲），点一下按相关度重排'}">
             ${ranked ? '已按相关度重排' : '按 B 站原序'}
@@ -3323,22 +3401,27 @@ async function renderSearch() {
         </div>
       </div>
       <div class="block-actions">
-        <button class="ghost-btn" id="btnPlayAll">${ic('i-play')}<span>播放全部</span></button>
-        <button class="ghost-btn" id="btnPrevPage">← 上一页</button>
+        <button class="ghost-btn" id="btnPlayAll"${hasResults ? '' : ' disabled'}>${ic('i-play')}<span>播放全部</span></button>
+        <button class="ghost-btn" id="btnPrevPage"${searchPage <= 1 ? ' disabled' : ''}>← 上一页</button>
         <button class="ghost-btn" id="btnNextPage">下一页 →</button>
       </div>
     </div>
-    ${trackListHTML(searchResults, { detail: true })}`;
+    ${body}`;
 }
 
 async function doSearch(keyword, page = 1) {
+  const request = ++searchRequest;
+  const latest = () => request === searchRequest;
   searchKeyword = keyword;
   searchPage = page;
-  syncNavHighlight();   // 搜索结果是"临时页"，进来就把侧栏高亮清掉（不然会停在上一项）
-  content().innerHTML = `<div class="loading-block"><div class="spinner"></div>正在 B 站搜索…</div>`;
+  searchStatus = 'loading';
+  searchResults = [];
+  syncNavHighlight();
+  renderSearch();
   try {
-    // v2.13.0：默认走本地重排（把人要找的原曲顶上去），用户可在结果页一键换回 B 站原序
     const res = await api('search', keyword, page, { rank: DB.settings.searchRank !== false });
+    if (!latest()) return;
+    searchStatus = 'ready';
     searchResults = res.list.map((v) => ({
       bvid: v.bvid,
       cid: null,        // 搜索结果没有 cid，播放时再补全
@@ -3349,9 +3432,12 @@ async function doSearch(keyword, page = 1) {
       cover: v.cover,
       duration: parseDuration(v.duration),
     }));
-    await renderSearch();
+    if (currentView === 'search') renderSearch();
   } catch (err) {
-    content().innerHTML = `<div class="err">搜索失败：${esc(err.message)}</div>`;
+    if (!latest()) return;
+    searchError = err.message;
+    searchStatus = 'error';
+    if (currentView === 'search') renderSearch();
   }
 }
 
@@ -3636,7 +3722,7 @@ function listSearchQuery() {
  *  ★ 收口成一个函数，是因为这个判断现在有三处要用（清空 / 带词 / 搜索过滤），
  *    分散写三遍迟早有一处漏掉 —— 漏掉的表现是"从解析页切到发现页，搜索词还赖着"。 */
 function viewHasListSearch(view) {
-  return view === 'favorites' || view === 'parsed' || String(view || '').startsWith('playlist:');
+  return view === 'favorites' || view === 'myfolder' || view === 'parsed' || String(view || '').startsWith('playlist:');
 }
 
 function listSearchCarry() {
@@ -3695,13 +3781,14 @@ function listSubText() {
  *  ★ 只有「我喜欢」「歌单」两页用，别的页面的 .block-head 一个字都没动
  *    （给 .block-head 加 has-search 修饰类，避免影响另外 11 处布局）。 */
 function listSearchHTML() {
+  const page = currentView === 'myfolder';
   if (!listSearchOpen && !listSearch) {
-    return `<div class="bh-search"><button class="ghost-btn bh-search-btn" id="btnListSearch" title="在这个列表里搜歌">${ic('i-search')}</button></div>`;
+    return `<div class="bh-search"><button class="ghost-btn bh-search-btn" id="btnListSearch" title="${page ? '搜索本页' : '在这个列表里搜歌'}">${ic('i-search')}</button></div>`;
   }
   return `
     <div class="bh-search open">
       <input class="bh-search-input" id="listSearchInput" type="text"
-             placeholder="搜这个列表里的歌名 / UP 主…" value="${esc(listSearch)}" />
+             placeholder="${page ? '搜索本页' : '搜这个列表里'}的歌名 / UP 主…" value="${esc(listSearch)}" />
       <button class="ghost-btn bh-search-clear" id="btnListSearchClear" title="清空并收起">✕</button>
     </div>`;
 }
@@ -3753,7 +3840,7 @@ function sortBtnHTML() {
       return `<button class="sort-item${active ? ' on' : ''}" data-by="${o.by}">${o.name}${active ? (sortState.dir === 1 ? ' ↑' : ' ↓') : ''}</button>`;
     }).join('');
   return `<span class="sort-wrap">
-    <button class="ghost-btn${cur ? ' on' : ''}" id="btnSort">${ic('i-order')}<span>${esc(label)}</span></button>
+    <button class="ghost-btn${cur ? ' on' : ''}" id="btnSort" title="${currentView === 'myfolder' ? '本页排序' : '排序'}">${ic('i-order')}<span>${esc(label)}</span></button>
     <span class="sort-menu" id="sortMenu">${items}</span>
   </span>`;
 }
@@ -3795,6 +3882,13 @@ function currentListHTML() {
   const q = listSearchQuery();
   const innerHits = q ? (t) => collectInnerHits(t, q) : null;
   const emptyHint = q ? '换个关键词试试，或者点右边的 ✕ 清空搜索' : '';
+  if (currentView === 'myfolder') {
+    return trackListHTML(list, {
+      pick: picking, pickSet: picking ? selPick.selected : null, pickIdOf: selectionKey,
+      innerHits, emptyIcon: 'i-note',
+      emptyText: q ? '本页没有匹配的歌' : '这个收藏夹是空的', emptyHint: q ? emptyHint : '',
+    });
+  }
   if (currentView === 'favorites') {
     return trackListHTML(list, {
       // 勾选模式下把「移除」收起来：一行里"点一下是勾选、旁边那个点一下是删掉"太容易点错
@@ -3842,7 +3936,7 @@ function refreshListOnly() {
   if (!box) { renderAll(); return; }
   box.innerHTML = currentListHTML();
   const sub = document.querySelector('#content .block-sub');
-  if (sub) sub.textContent = listSubText();
+  if (sub && currentView !== 'myfolder') sub.textContent = listSubText();
 }
 
 /** 展开搜索框并聚焦 */
@@ -4121,10 +4215,12 @@ function statTrackFrom(key) {
   }
 
   if (!t.bvid) return null;
+  const oldCid = String(key).match(/\|(\d+)$/);
+  const cid = Number(t.cid || (oldCid && oldCid[1]));
   return {
     bvid: t.bvid,
-    cid: null,
-    page: 1,
+    cid: Number.isSafeInteger(cid) && cid > 0 ? cid : null,
+    page: t.page || 0,
     title: t.title || '未知歌曲',
     author: t.author || '',
     mid: t.mid || 0,
@@ -4151,8 +4247,8 @@ function renderPlaylist(playlistId) {
       <div class="block-actions">
         ${sortBtnHTML()}
         <button class="ghost-btn${picking ? ' on' : ''}" id="btnSelectPl">${ic('i-check')}<span>${picking ? '退出批量选择' : '批量选择'}</span></button>
-        <button class="ghost-btn" id="btnRenamePl">重命名</button>
-        <button class="ghost-btn" id="btnDelPl">删除歌单</button>
+        <button class="ghost-btn" id="btnRenamePl">重命名本地歌单</button>
+        <button class="ghost-btn" id="btnDelPl">删除本地歌单</button>
       </div>
     </div>
     ${picking ? selBarHTML() : ''}
@@ -4393,7 +4489,7 @@ async function openMyPage() {
   currentView = 'my';
   // 已经认过人就不重复请求（切走再回来直接用缓存；想刷新重启软件即可 —— 低频页面）
   if (myPageState) { renderMyPage(); return; }
-  myPageState = { me: null, folders: null, loading: true, error: null };
+  myPageState = { me: null, folders: null, loading: true, error: null, query: '', order: '' };
   renderMyPage();
   try {
     const me = await api('myInfo');   // 没 Cookie / 过期会抛（reason: no-cookie / cookie-expired）
@@ -4436,19 +4532,39 @@ function renderMyPage() {
         </div>
       </div>
     </div>
-    ${folders.length
+    <div class="folder-tools">
+      <input type="search" class="prompt-input" id="myFolderQuery" aria-label="搜索收藏夹名称" placeholder="搜索收藏夹名称" value="${esc(st.query)}" />
+      <select class="ghost-btn" id="myFolderOrder" aria-label="收藏夹排序">
+        <option value="">默认顺序</option><option value="name-asc">名称 ↑</option><option value="name-desc">名称 ↓</option>
+        <option value="count-desc">视频数 ↓</option><option value="count-asc">视频数 ↑</option>
+      </select>
+    </div><div id="myFolderCards"></div>`;
+  $('myFolderOrder').value = st.order;
+  $('myFolderOrder').onchange = e => { st.order = e.target.value; renderMyCards(st); };
+  $('myFolderQuery').oninput = e => { st.query = e.target.value; renderMyCards(st); };
+  $('myFolderCards').onclick = e => {
+    const card = e.target.closest('[data-myfav]');
+    if (card) openMyFolder(card.dataset.myfav, card.dataset.name);
+  };
+  renderMyCards(st);
+}
+
+function renderMyCards(st) {
+  const q = st.query.trim().toLowerCase();
+  const folders = st.folders.filter(f => f.title.toLowerCase().includes(q));
+  if (st.order) {
+    const [by, dir] = st.order.split('-');
+    folders.sort((a, b) => (by === 'name' ? a.title.localeCompare(b.title, 'zh-Hans-CN', { numeric: true }) : a.count - b.count)
+      * (dir === 'asc' ? 1 : -1));
+  }
+  $('myFolderCards').innerHTML = folders.length
       ? `<div class="card-grid">${folders.map((f) => `
           <div class="card" data-myfav="${esc(f.id)}" data-name="${esc(f.title)}">
             <div class="thumb${f.cover ? '' : ' no-cover'}"${f.cover ? ` style="background-image:url('${esc(f.cover)}')"` : ''}></div>
             <div class="c-title">${esc(f.title)}${f.private ? '<span class="c-priv">私密</span>' : ''}</div>
             <div class="c-sub">${f.count} 个视频</div>
           </div>`).join('')}</div>`
-      : `<div class="empty"><div class="big">${ic('i-heart')}</div><div class="msg">你的 B 站账号下没有收藏夹</div><div class="hint">在 B 站网页上建一个，回来这里就能看到。</div></div>`}
-    <div class="my-import-tip">想把收藏夹批量加进本地歌单？侧栏「我的歌单」旁的下载按钮就是干这个的。</div>`;
-
-  content().querySelectorAll('[data-myfav]').forEach((el) => {
-    el.addEventListener('click', () => openMyFolder(el.dataset.myfav, el.dataset.name));
-  });
+      : st.query ? `<div class="empty">没有匹配的收藏夹</div>` : `<div class="empty"><div class="big">${ic('i-heart')}</div><div class="msg">你的 B 站账号下没有收藏夹</div><div class="hint">在 B 站网页上建一个，回来这里就能看到。</div></div>`;
 }
 
 /* 我的收藏夹浏览视图（v2.12.5）：带总数和分页。
@@ -4457,52 +4573,83 @@ function renderMyPage() {
      分页条组件 paginationHTML 也是现成的，没理由不齐 —— 这就是照搬没搬全的教训。
    ★ 不再复用解析页（parsed）：那边没有"总数 / 翻页"的概念，硬塞会把它的
      数据结构撑歪。独立视图 + paginationHTML，四十行就齐了。 */
-let myFolderState = null;   // { id, name, list, page, total, loading, error }
+let myFolderState = null;
+let myFolderRequest = 0;
 
 async function openMyFolder(mediaId, name, page = 1) {
-  // 翻页时保留旧列表 —— 翻页的瞬间不至于闪成空白
-  const keep = myFolderState && myFolderState.id === mediaId ? myFolderState.list : [];
-  myFolderState = { id: mediaId, name, list: keep, page, total: keep.length, loading: true, error: null };
+  if (currentView !== 'myfolder' || myFolderState?.id !== mediaId) {
+    const count = myPageState?.folders?.find(f => String(f.id) === String(mediaId))?.count || 0;
+    myFolderState = { id: mediaId, name, count, total: count, importing: false, importError: '' };
+    listSearchView = 'myfolder';
+    listSearch = ''; listSearchOpen = false;
+    sortState = null; selPick = null;
+  }
+  const st = myFolderState;
+  const request = ++myFolderRequest;
+  Object.assign(st, { page, list: [], hasMore: null, loading: true, error: null });
   currentView = 'myfolder';
-  renderMyFolder();
+  renderAll();
+  const latest = () => request === myFolderRequest && st === myFolderState;
   try {
     const res = await api('favMedias', mediaId, page);
-    const me = myPageState && myPageState.me;
-    myFolderState.list = res.list.map((m) => ({
-      bvid: m.bvid, cid: null, page: 1,
-      title: m.title, author: m.author || (me ? me.name : ''),
-      cover: m.cover, duration: m.duration,
-    }));
-    myFolderState.total = res.total || myFolderState.list.length;
-    myFolderState.loading = false;
+    if (!latest()) return;
+    st.list = res.list.map(m => impTrackOf(m, 'fav'));
+    st.pageSize = res.pageSize || 30;
+    st.hasMore = res.hasMore;
+    st.total = res.total || Math.max(st.count, (page - 1) * st.pageSize + st.list.length);
   } catch (err) {
-    myFolderState.loading = false;
-    myFolderState.error = err;
+    if (!latest()) return;
+    st.error = err;
   }
-  if (currentView === 'myfolder') renderMyFolder();   // 用户中途切走了就别抢画面
+  st.loading = false;
+  if (currentView === 'myfolder') renderMyFolder();
+}
+
+async function importMyFolder(st) {
+  if (st.importing) return;
+  st.importing = true;
+  st.importError = '';
+  renderMyFolder();
+  const active = () => currentView === 'myfolder' && myFolderState === st;
+  try {
+    const selected = new Map();
+    await impFetchAll('fav', st.id, st.total, st.id, selected);
+    if (!active()) return;
+    const pl = { id: uid(), name: st.name, tracks: Array.from(selected.values(), item => item.track) };
+    if (!await persist(pl)) throw new Error('本地歌单保存失败');
+    if (active()) currentView = 'playlist:' + pl.id;
+    renderAll();
+  } catch (err) {
+    st.importError = err.message || String(err);
+  } finally {
+    st.importing = false;
+    if (active()) renderMyFolder();
+  }
 }
 
 function renderMyFolder() {
   const st = myFolderState;
-  currentView = 'myfolder';
-  const count = st.total || st.list.length;
-  const totalPages = Math.max(1, Math.ceil(count / 30));
+  const lastKnownPage = Math.ceil(st.total / (st.pageSize || 30));
+  const totalPages = st.hasMore === false ? st.page : Math.max(st.page + (st.hasMore ? 1 : 0), lastKnownPage);
   content().innerHTML = `
-    <div class="block-head">
+    <div class="block-head folder-head">
       <div>
         <button class="ghost-btn" id="btnMyBack">← 返回我的主页</button>
-        <div class="block-title" style="margin-top:10px">${esc(st.name)}</div>
-        <div class="block-sub">共 ${count} 个视频${st.loading ? ' · 正在读取…' : ''}</div>
+        <div class="block-title">${esc(st.name)}</div>
+        <div class="block-sub">B 站收藏夹 · 共 ${st.total} 个视频 · 第 ${st.page} 页</div>
       </div>
-      <div class="block-actions">${sortBtnHTML()}</div>
+      <div class="folder-tools">
+        ${listSearchHTML()}${sortBtnHTML()}
+        <button class="ghost-btn" id="btnSelectFolder">${selPick ? '退出批量选择' : '批量选择'}</button>
+        <button class="ghost-btn" id="btnImportMyFolder" ${st.importing || !st.total ? 'disabled' : ''}>${st.importing ? '正在导入…' : st.importError ? '重试导入本地歌单' : '导入为本地歌单'}</button>
+      </div>
     </div>
-    ${st.error ? `<div class="err">读取失败：${esc(st.error.message || String(st.error))}</div>` : ''}
-    <div id="listBody">${trackListHTML(currentTracks(), {
-      emptyIcon: 'i-note',
-      emptyText: st.loading ? '正在读取…' : '这个收藏夹是空的',
-      emptyHint: st.loading ? '' : '可能里面还没放东西',
-    })}</div>
-    ${count > 30 ? paginationHTML(st.page, totalPages) : ''}`;
+    ${st.importError ? `<div class="err" role="alert">导入失败：${esc(st.importError)}</div>` : ''}
+    ${selPick ? selBarHTML() : ''}
+    ${st.loading ? '<div class="loading-block">正在读取…</div>' : st.error
+      ? `<div class="err">读取失败：${esc(st.error.message)} <button class="ghost-btn" id="btnRetryFolder">重试本页</button></div>`
+      : `<div id="listBody">${currentListHTML()}</div>`}
+    ${totalPages > 1 ? paginationHTML(st.page, totalPages) : ''}`;
   bindSortBtn();
 }
 
@@ -4655,7 +4802,7 @@ function impTrackOf(v, source, mid) {
   // 收藏夹接口的 duration 已经是秒数
   return {
     bvid: v.bvid, cid: null, page: 1,
-    title: v.title, author: '', cover: v.cover || '', duration: v.duration || 0,
+    title: v.title, author: v.author || '', cover: v.cover || '', duration: v.duration || 0,
   };
 }
 
@@ -4784,20 +4931,19 @@ function impClear() {
  * @param {string} from      选择集里的来源标记
  * @returns {Promise<number>} 新加进去的条数
  */
-async function impFetchAll(source, id, total, from) {
-  const pageSize = 30;
-  const cap = 20;   // 最多自动翻 20 页（600 首）。再多就请用户进去逐页挑，别把接口刷爆
-  const pages = Math.min(Math.max(1, Math.ceil((total || 0) / pageSize)), cap);
+async function impFetchAll(source, id, total, from, selected = impState.selected) {
+  // 收藏夹以接口的 hasMore 为准。投稿保留原有的自动翻页上限。
+  const upPages = Math.min(20, Math.max(1, Math.ceil(total / 30)));
   let added = 0;
-  for (let p = 1; p <= pages; p += 1) {
+  for (let p = 1; source === 'fav' || p <= upPages; p += 1) {
     const res = source === 'fav'
       ? await api('favMedias', id, p)
       : await api('upVideos', id, p);
     (res.list || []).forEach((v) => {
       const t = impTrackOf(v, source, id);
       if (!t.bvid) return;
-      if (!impState.selected.has(t.bvid)) {
-        impState.selected.set(t.bvid, { track: t, from });
+      if (!selected.has(t.bvid)) {
+        selected.set(t.bvid, { track: t, from });
         added += 1;
       }
     });
@@ -5013,184 +5159,61 @@ function rerenderKeepScroll() {
 }
 
 /** 重算「已下载」的 key 集合。DB.local 或任务表一变就得调一次。 */
+const taskAvailability = new Map();
 function rebuildDlKeys() {
-  const s = new Set();
-  for (const e of (DB.local || [])) if (e && e.key) s.add(String(e.key));
-  for (const t of dlTasks) if (t && t.key && t.status === 'done') s.add(String(t.key));
-  dlKeys = s;
+  const keys = new Set();
+  for (const e of DB.local || []) if (e && e.key && !e.missing) keys.add(String(e.key));
+  for (const t of dlTasks) {
+    if (t.status === 'done' && t.key && t.file && t.targetDir && taskAvailability.get(joinPath(t.targetDir,t.file)) !== 'missing') keys.add(t.key);
+  }
+  dlKeys = keys;
 }
-
-/* ★★ v2.8.0 修订：失联文件体检（真机反馈 —— 在资源管理器里直接删文件后，绿勾还在，
-   再点还显示「已下载」不肯重下）。
-
-   根因：rebuildDlKeys() 是**纯字符串**运算，从头到尾没查过磁盘 —— 它只认
-   DB.local 与已完成任务表里那两条记录。文件被外部删掉后记录还在，于是绿勾一直挂着；
-   而点「已下载」走的是 download:reveal（开文件夹），不是重新入队 → 点多少次都不重下。
-
-   所以补一道体检：拿现成的 local:stat（main.js:1232）问一遍"这些路径还在不在"，
-   把 exists:false 的条目从 DB.local 里剔掉，再重算绿勾。
-
-   ★ 三个节制点：
-     ① **60 秒节流** —— 切换视图会频繁调它，每次都发 IPC 问一遍磁盘没必要。
-     ② **只在有东西可查时才发** —— 空库直接返回，不发空请求。
-     ③ **只在真的删掉了条目时才落盘** —— 免得白白写那个 6MB 的存档。
-
-   ★ 为什么"删 DB.local 里的数据条目"是允许的：store-migrate.js 那条「只许补、不许删」
-     管的是**结构字段定义**（dir / concurrent 这些字段不能悄悄删掉，否则老存档读不出来）。
-     数据条目本来就该随用户的删除而消失 —— 下载管理里的「删除」早就在干这件事了。
-     凡是被剔掉的 key，顺手把已完成任务也从任务表里清掉，两边保持一致。 */
-let localSweepAt = 0;          // 上次体检的时间戳（节流用）
+let localSweepAt = 0;
 let localSweepBusy = false;
-
 async function sweepMissingLocal(force) {
   const now = Date.now();
-  // ① 60 秒内且不是强制 → 直接跳过。切视图那几次够用了，别每次都摸盘
   if (!force && now - localSweepAt < 60000) return 0;
-  if (localSweepBusy) return 0;          // 上一次还没回来，别叠着发
-  const list = Array.isArray(DB.local) ? DB.local.filter((e) => e && e.path) : [];
-  if (!list.length) { localSweepAt = now; return 0; }   // ② 空库不查
-
+  if (localSweepBusy) return 0;
   localSweepBusy = true;
-  let gone = [];
-  try {
-    const res = await api('localStat', list.map((e) => e.path));
-    const arr = Array.isArray(res) ? res : [];
-    // 建立"路径 → 还在不在"的表。★ 主进程逐条返回，顺序与传入一致，
-    //   但这里按 path 建表而不是按下标 —— 万一以后主进程改了顺序也不会错删。
-    const alive = new Map();
-    for (const r of arr) if (r && r.path) alive.set(String(r.path), r.exists === true);
-    for (const e of list) {
-      // ★ 查不到的那条**当它还活着** —— 宁可多留一个绿勾，也不能因为一次查询遗漏
-      //   就把用户的下载记录误删（那才是真正找不回来的损失）。
-      const exists = alive.has(String(e.path)) ? alive.get(String(e.path)) : true;
-      if (!exists) gone.push(e);
+  try { await checkLocalMissing(); localSweepAt = now; }
+  finally { localSweepBusy = false; }
+}
+/** 点下载时重新检查所有副本，包括之前被标失效的路径。 */
+async function revealOrRedownload(track) {
+  const key = `${track.bvid}:${track.cid}`;
+  const refs = new Map();
+  for (const entry of DB.local || []) {
+    if (entry?.path && String(entry.key) === key) refs.set(entry.path, { path: entry.path });
+  }
+  for (const task of dlTasks) {
+    if (task.status === 'done' && task.key === key && task.targetDir && task.file) {
+      refs.set(joinPath(task.targetDir, task.file), { id: task.id });
     }
-  } catch (err) {
-    // 问不到就当没体检过：不清、不提示。下次进视图再试
-    console.error('检查本地文件是否还在失败', err);
-    localSweepBusy = false;
-    return 0;
   }
-  localSweepAt = now;
-  localSweepBusy = false;
-  if (!gone.length) return 0;
-
-  const gonePaths = new Set(gone.map((e) => String(e.path)));
-  const goneKeys = new Set(gone.filter((e) => e.key).map((e) => String(e.key)));
-  DB.local = (DB.local || []).filter((e) => !e || !gonePaths.has(String(e.path)));
-
-  // 已完成任务表里那些对应的也清掉 —— 否则绿的来源从任务表那边又冒出来
-  if (goneKeys.size) {
-    let removed = false;
-    for (const t of dlTasks) {
-      if (t && t.status === 'done' && t.key && goneKeys.has(String(t.key))) {
-        t.status = 'gone'; removed = true;      // 界面不显示这种状态，等同于删除
-      }
-    }
-    if (removed) dlTasks = dlTasks.filter((t) => t.status !== 'gone');
-  }
-  rebuildDlKeys();
-  persistLater();                 // ③ 只有真删了东西才落盘
-  return gone.length;
-}
-
-/**
- * 给单条本地记录做一次即时体检。
- * ★ 与 sweepMissingLocal 的区别：这个是"点它那一刻"用的，**不节流、不看缓存** ——
- *   要的就是"现在这一刻磁盘上到底有没有"。返回 true = 文件还在。
- *
- * ★ 关键：问不到（IPC 挂了 / 超时）时返回 **true**（当它还活着）。
- *   理由同上 —— 宁可让用户点一下开文件夹失败，也不能因为一次查询异常
- *   就把他明明还在的下载记录清掉。
- */
-async function localFileAlive(entry) {
-  if (!entry || !entry.path) return false;
-  try {
-    const res = await api('localStat', [entry.path]);
-    const r = Array.isArray(res) ? res[0] : null;
-    if (!r) return true;
-    return r.exists === true;
-  } catch (err) {
-    console.error('检查单个本地文件失败', err);
-    return true;
-  }
-}
-
-/**
- * 找出某一首歌在本地库里的那条记录（没有就 null）。
- * ★ 匹配方式：优先用 key（bvid:cid，最可靠）；key 没有时退回比路径。
- *   注意下载条目**一定有 key**（downloader 落盘时写进去的），
- *   手动导入的条目才可能没有 key —— 那种本来也不参与"已下载"判定。
- */
-function findLocalEntryOf(track) {
-  if (!track || !track.bvid || !track.cid) return null;
-  const key = track.bvid + ':' + String(track.cid);
-  return (DB.local || []).find((e) => e && e.key && String(e.key) === key) || null;
-}
-
-/**
- * 绿勾被点那一刻的兜底（真机反馈的核心一条）。
- *
- * 原逻辑：已下载 → 直接 download:reveal 去开文件夹。外部删了文件后，
- * reveal 抛「文件不在了」，界面只弹一句报错，**然后什么都不做** ——
- * 用户得自己去下载管理里删掉那条记录才能重下。
- *
- * 新逻辑：先 stat 一次，
- *   · 文件还在  → 照旧开文件夹（原行为不变）
- *   · 文件没了  → 静默把失效记录剔掉（本地库 + 已完成任务），
- *                 重算绿勾 → 行内按钮**立刻变回下载箭头**，
- *                 并把这首歌**直接加进下载队列**（Neo 要的"能重新下"）
- */
-async function revealOrRedownload(track, task) {
-  const entry = findLocalEntryOf(track);
-  const path = (entry && entry.path) || (task && task.file && dlDir ? joinPath(dlDir, task.file) : '');
-  const alive = path ? await localFileAlive({ path }) : true;
-
-  if (alive) {
+  const states = await probeLocalPaths(refs.keys());
+  if (applyLocalFileStates(states)) renderAll();
+  let revealError;
+  for (const [path, ref] of refs) {
+    if (states.get(path)?.state !== 'present') continue;
     try {
-      await api('downloadReveal', entry ? entry.path : (task && task.file));
-    } catch (err) {
-      toast(err.message || '找不到这个文件');
-    }
+      await api('downloadReveal', ref);
+      return;
+    } catch (err) { revealError = err; }
+  }
+  if (revealError) { toast(revealError.message || '找不到这个文件'); return; }
+  if ([...refs.keys()].some(path => states.get(path)?.state !== 'missing')) {
+    toast('暂时无法访问下载文件，请确认磁盘已连接');
     return;
   }
+  await enqueueDownloads([track]);
+}
 
-  // ---- 文件真的没了 ----
-  // ① 清本地库那条（绿勾的第一来源）
-  if (entry) {
-    DB.local = (DB.local || []).filter((e) => e !== entry);
-    persistLater();
-  }
-
-  // ② 清"已完成任务"那条（绿勾的第二来源）。
-  //   ★ 不能只看界面这份 dlTasks 镜像 —— 它可能是空的（清过 downloads.json，
-  //     或者这次会话还没拉到任务表）。所以**直接问主进程要一份全量**再挑出同 key 的。
-  const key = track.bvid + ':' + String(track.cid);
-  let candidates = dlTasks.filter((t) => t && t.status === 'done' && String(t.key) === key);
-  if (!candidates.length) {
-    try {
-      const r = await api('downloadList');
-      const all = Array.isArray(r && r.tasks) ? r.tasks : [];
-      candidates = all.filter((t) => t && t.status === 'done' && String(t.key) === key);
-    } catch (_) { /* 问不到就算了，下面照样重下 */ }
-  }
-  for (const t of candidates) {
-    // 文件已经不在，这条"已完成"记录没有任何意义了。删掉它（deleteFile 传 false ——
-    // 文件本来就没了，别让主进程去删一个不存在的路径）。
-    // ★ 这一步很关键：主进程的 localKeys（它判"已下过"用的）是界面存档驱动的，
-    //   界面清了存档之后它下次 save 会跟着对齐；但它的 downloads.json 里那条
-    //   带 skipExisting 的"已完成"记录必须主动删掉，否则重下会被它拦下来说"本地已有"。
-    try { await api('downloadRemove', [t.id], false); } catch (_) { /* 失败也不影响重下 */ }
-  }
-  if (candidates.length) {
-    const ids = new Set(candidates.map((t) => t.id));
-    dlTasks = dlTasks.filter((t) => !ids.has(t.id));
-  }
-
-  rebuildDlKeys();
-  renderAll();                       // 行内绿勾 → 立刻变回下载箭头
-  toast('本地文件已不在了，已清掉这条记录，重新下载中…');
-  enqueueDownloads([track]);         // ★ 直接重下，用户不用自己去下载管理删
+async function resolveDownloadPart(track) {
+  try { await ensureCid(track); }
+  catch (_) { /* 没有可下载的分 P */ }
+  if (track.cid) return true;
+  toast('这首歌取不到下载地址');
+  return false;
 }
 
 /** 这首歌是不是已经在本地库里了（行内按钮 / 播放条按钮据此变成绿勾）。 */
@@ -5203,7 +5226,9 @@ function isDownloaded(track) {
 function taskForTrack(track) {
   if (!track || !track.bvid || !track.cid) return null;
   const key = track.bvid + ':' + String(track.cid);
-  return dlTasks.find((x) => x.key === key) || null;
+  const matches = dlTasks.filter(x => x.key === key);
+  return matches.find(x => x.status === 'queued' || x.status === 'downloading') ||
+    matches.slice().reverse().find(x => x.status === 'done' && x.targetDir && x.file && taskAvailability.get(joinPath(x.targetDir,x.file)) !== 'missing') || matches.at(-1) || null;
 }
 
 /**
@@ -5442,7 +5467,7 @@ function selActions() {
   }
   // ★ v2.11.0：解析页不是"用户的库"，没有"移出"这回事 ——
   //   给它一个「移出歌单」按钮，点下去只会问"从哪个歌单移出"，纯属添乱。
-  if (currentView !== 'parsed') {
+  if (currentView !== 'parsed' && currentView !== 'myfolder') {
     acts.push({
       id: 'btnSelRemove',
       icon: 'i-trash',
@@ -5524,7 +5549,7 @@ function pickOps() {
   if (selPick) {
     const tracks = currentTracks();
     return {
-      keyOf: (i) => selKey(tracks[i]),
+      keyOf: (i) => selectionKey(tracks[i]),
       has: (k) => selPick.selected.has(k),
       set: (k, i, on) => { if (on) selPick.selected.set(k, tracks[i]); else selPick.selected.delete(k); },
     };
@@ -5696,10 +5721,15 @@ function onPickPointerUp() {
 }
 
 /** 点整行 = 勾 / 取消（和导入页 impToggle 一套逻辑，只是换了个选择集） */
+function selectionKey(t) {
+  // 收藏夹的一行是一个视频；点播补 cid 和重新翻页都不能改变勾选身份。
+  return currentView === 'myfolder' ? t?.bvid : selKey(t);
+}
+
 function selToggle(i) {
   if (!selPick) return;
   const t = currentTracks()[i];
-  const k = selKey(t);
+  const k = selectionKey(t);
   if (!k) return;
   if (selPick.selected.has(k)) selPick.selected.delete(k);
   else selPick.selected.set(k, t);
@@ -5709,7 +5739,7 @@ function selToggle(i) {
 function selPickAll() {
   if (!selPick) return;
   for (const t of currentTracks()) {
-    const k = selKey(t);
+    const k = selectionKey(t);
     if (k) selPick.selected.set(k, t);
   }
   rerenderKeepScroll();
@@ -5948,6 +5978,8 @@ function dlRowHTML(t) {
     ? `<div class="dl-cover" style="background-image:url('${esc(t.cover)}')"></div>`
     : `<div class="dl-cover"></div>`;
 
+  const boundPath = t.targetDir && t.file ? joinPath(t.targetDir, t.file) : '';
+  const missing = t.status === 'done' && taskAvailability.get(boundPath) === 'missing';
   let status = '';
   let sub = '';                 // ★ 一律存**纯文本**，由下面模板统一 esc 一次，别在这儿先转义
   let ops = '';
@@ -5964,13 +5996,11 @@ function dlRowHTML(t) {
     sub = `${t.author ? t.author + ' · ' : ''}${fmtBytes(t.received)}${t.total ? ' / ' + fmtBytes(t.total) : ''}`;
     ops = dlOpBtn('resume', '继续下载', 'i-play', t.id) + dlOpBtn('cancel', '取消并删掉临时文件', 'i-off', t.id);
   } else if (t.status === 'done') {
-    status = '已完成';
+    status = missing ? '文件已丢失' : '已完成';
     sub = `${t.author ? t.author + ' · ' : ''}${fmtBytes(t.received)}`;
-    // ★ v2.8.0 批次 B：下完的歌现在能直接从下载管理播了（批次 A 故意压着没放 ——
-    //   那时 local:// 的渲染分支还没接，放一个点了没反应的「播放」比不放更糟）。
-    ops = dlOpBtn('play', '播放', 'i-play', t.id)
-        + dlOpBtn('reveal', '打开所在位置', 'i-reveal', t.id)
-        + dlOpBtn('remove', '删除这条记录', 'i-trash', t.id);
+    if (missing) ops = dlOpBtn('redownload', '重新下载', 'i-retry', t.id);
+    else if (boundPath) ops = dlOpBtn('play', '播放', 'i-play', t.id) + dlOpBtn('reveal', '打开所在位置', 'i-reveal', t.id);
+    ops += dlOpBtn('remove', '删除这条记录', 'i-trash', t.id);
   } else {
     status = '失败';
     sub = `${t.author ? t.author + ' · ' : ''}${t.error || '下载失败'}`;
@@ -5983,7 +6013,7 @@ function dlRowHTML(t) {
       <div class="dl-meta">
         <div class="dl-line1">
           <span class="dl-title" title="${esc(t.title)}">${esc(t.title || t.bvid)}</span>
-          <span class="dl-status${t.status === 'done' ? ' ok' : (t.status === 'failed' ? ' err' : '')}">${esc(status)}</span>
+          <span class="dl-status${missing || t.status === 'failed' ? ' err' : (t.status === 'done' ? ' ok' : '')}">${esc(status)}</span>
         </div>
         <div class="dl-sub">${esc(sub)}</div>
         ${(t.status === 'downloading' || t.status === 'paused')
@@ -6067,10 +6097,10 @@ function patchDlProgress(list) {
 /** 「删除记录」确认框。★ 默认**不勾**"同时删磁盘文件"——
  *  删记录可逆（重下就有），删文件不可逆，所以危险的那一半必须用户主动勾。
  *  ★ v2.8.0：文案写明"本地歌曲库里那条也会一起走" —— 否则用户会以为绿勾还挂着是没删掉。 */
-function askRemoveTask(title) {
+function askRemoveTask(title, knownLocation = true) {
   const p = openPrompt('删除下载记录',
     `<div class="pl-empty" style="padding:0">「${esc(title || '这首歌')}」会从下载列表和本地歌曲库里移掉。</div>` +
-    `<label class="dl-del-chk"><input type="checkbox" id="promptDelFile" /><span>同时删掉磁盘上的文件（不可恢复）</span></label>`,
+    `<label class="dl-del-chk"><input type="checkbox" id="promptDelFile" ${knownLocation ? '' : 'disabled'} /><span>${knownLocation ? '同时删掉磁盘上的文件（不可恢复）' : '旧任务未记录原目录，仅清理记录'}</span></label>`,
     `<button class="ghost-btn" id="promptCancel">取消</button>` +
     `<button class="primary-btn" id="promptOk">删除</button>`);
   $('promptOk').addEventListener('click', () => {
@@ -6088,47 +6118,41 @@ function askRemoveTask(title) {
  * @returns {boolean} 是否真的删掉了一条
  */
 function dropLocalEntryOf(t) {
-  if (!t || !t.file || !dlDir) return false;
-  const full = joinPath(dlDir, t.file);
+  if (!t.path) return false;
+  const full = t.path.replace(/\//g, '\\');
   const before = (DB.local || []).length;
-  DB.local = (DB.local || []).filter((e) => !e || e.path !== full);
-  if (DB.local.length === before) return false;
-  rebuildDlKeys();
-  persistLater();
-  return true;
+  DB.local = (DB.local || []).filter(e => e?.path?.replace(/\//g, '\\') !== full);
+  return DB.local.length < before;
+}
+
+async function removeDownloadRecords(ids, deleteFile) {
+  let result;
+  try { result = await api('downloadRemove', ids, deleteFile); }
+  catch (err) { toast(err.message || '删除失败'); return; }
+  const { removed = [], failed = [] } = result || {};
+  let changed = false;
+  for (const t of removed) {
+    if (dropLocalEntryOf(t)) changed = true;
+    if (t.path) taskAvailability.delete(t.path);
+  }
+  if (changed) persistLater();
+  await refreshDownloads();
+  renderAll();
+  const removedText = `已删除 ${removed.length} 条下载记录`;
+  toast(failed.length ? `${removedText} · ${failed.length} 条失败：${failed[0].error || '请重试'}` : removedText);
 }
 
 async function dlRemoveOne(t) {
-  const res = await askRemoveTask(t.title);
-  if (!res) return;                       // 用户取消 / 直接关掉了弹窗
-  try { await api('downloadRemove', [t.id], !!res.deleteFile); }
-  catch (err) { toast(err.message || '删除失败'); return; }
-
-  // ★ 不管勾没勾"同时删磁盘文件"，本地库那条都要走：
-  //   不勾 → 文件留在磁盘上，但它不该再算"已下载"；勾 → 文件也没了，更不该算。
-  dropLocalEntryOf(t);
-  await refreshDownloads();
-  renderAll();
+  const res = await askRemoveTask(t.title, !!t.targetDir);
+  if (res) await removeDownloadRecords([t.id], !!res.deleteFile);
 }
 
-/**
- * 「全部删除」：清空下载列表（v2.8.0，真机反馈"下载管理里没有全部删除的功能"）。
- * ★ 规矩和单条删除完全一致：默认只清记录（本地库那条也一起走，绿勾才会消失），
- *   勾上"同时删磁盘文件"才真去删文件。
- * ★ 正在下载的会先被中止 —— 主进程 `downloader.remove()` 里会 abort 掉运行中的请求。
- */
+/** 打开确认框时固定待删除 ID，实际文件路径以主进程返回为准。 */
 async function dlClearAll() {
   if (!dlTasks.length) return;
-  const ids = dlTasks.map((t) => t.id);
-  const res = await askRemoveTask(`全部 ${ids.length} 条下载记录`);
-  if (!res) return;
-  try { await api('downloadRemove', ids, !!res.deleteFile); }
-  catch (err) { toast(err.message || '删除失败'); return; }
-
-  for (const t of dlTasks) dropLocalEntryOf(t);
-  await refreshDownloads();
-  renderAll();
-  toast(`已删除 ${ids.length} 条下载记录`);
+  const ids = dlTasks.map(t => t.id);
+  const res = await askRemoveTask(`全部 ${ids.length} 条下载记录`, dlTasks.every(t => t.targetDir));
+  if (res) await removeDownloadRecords(ids, !!res.deleteFile);
 }
 
 async function dlClearFinished() {
@@ -6163,9 +6187,16 @@ async function dlRetryAll() {
  *   任务里存的是**相对文件名**（t.file），本地库里存的是**绝对路径**，
  *   所以要先拼出绝对路径再去找 DB.local 里那条。
  */
-function dlPlayTask(t) {
-  if (!t || !t.file || !dlDir) { toast('这个文件的位置还不知道呢'); return; }
-  const full = joinPath(dlDir, t.file);
+async function dlPlayTask(t) {
+  if (!t.file || !t.targetDir) { toast('这个文件的位置还不知道呢'); return; }
+  const full = joinPath(t.targetDir, t.file);
+  const states = await probeLocalPaths([full]);
+  if (applyLocalFileStates(states)) renderAll();
+  const state = states.get(full)?.state;
+  if (state !== 'present') {
+    toast(state === 'missing' ? '文件已丢失，可以重新下载' : '暂时无法访问下载文件，请确认磁盘已连接');
+    return;
+  }
   const entry = (DB.local || []).find((e) => e && e.path === full);
   if (!entry) {
     // 任务还在、本地库那条没了（用户手动删过 / 存档没对上）→ 兜底造一条临时曲目
@@ -6183,8 +6214,9 @@ async function handleDlAction(act, id) {
     else if (act === 'resume') await api('downloadResume', id);
     else if (act === 'retry')  await api('downloadRetry', id);
     else if (act === 'cancel') await api('downloadCancel', id);
-    else if (act === 'play')   { dlPlayTask(t); return; }
-    else if (act === 'reveal') { await api('downloadReveal', t.file); return; }
+    else if (act === 'play')   { await dlPlayTask(t); return; }
+    else if (act === 'redownload') { await revealOrRedownload(t); return; }
+    else if (act === 'reveal') { await api('downloadReveal', { id: t.id }); return; }
     else if (act === 'remove') { await dlRemoveOne(t); return; }
     else return;
   } catch (err) {
@@ -6327,40 +6359,52 @@ function backfillLocalDuration(p, dur) {
 }
 
 /** 播放时发现文件不在了 → 标记失效（列表置灰 + 顶部黄条），不删记录。 */
-function markLocalMissing(p) {
-  const e = (DB.local || []).find((x) => x && x.path === p);
-  if (!e || e.missing) return;
-  e.missing = true;
-  persistLater();
+async function markLocalMissing(p) {
+  if (!p) return;
+  await checkLocalMissing();
   renderAll();
 }
 
-/**
- * 批量标记失联（进「本地歌曲」页时体检一次）。
- * ★ 与 sweepMissingLocal 的区别：那个是"下载记录 + 绿勾"的体检（会**删**记录、允许重下）；
- *   这个是本地库的"导入文件被挪走"检测（**只标记不删** —— 用户可能只是换了盘符，
- *   删了记录他得重新导入一遍，标一下让他自己决定）。
- */
-async function checkLocalMissing() {
-  const list = (DB.local || []).filter((e) => e && e.path);
-  if (!list.length) return;
-  let res;
-  try { res = await api('localStat', list.map((e) => e.path)); }
-  catch (_) { return; }   // 查不到就当都还在，别误标
-  if (!Array.isArray(res)) return;
-  const byPath = new Map(res.map((r) => [String(r.path), r]));
-  let changed = false;
-  for (const e of list) {
-    const r = byPath.get(String(e.path));
-    // 查不到这条 → 当它还在（宁可不标，别误标）
-    const miss = r ? r.exists !== true : false;
-    if (!!e.missing !== miss) { e.missing = miss; changed = true; }
-    if (r && r.exists && r.size && e.size !== r.size) e.size = r.size;
-  }
-  if (changed) persistLater();
+async function probeLocalPaths(paths) {
+  const unique = [...new Set(paths)];
+  if (!unique.length) return new Map();
+  try {
+    const rows = await api('localStat', unique);
+    if (Array.isArray(rows)) {
+      return new Map(rows.map(row => [row.path, {
+        ...row, state: row.state || (row.exists ? 'present' : 'missing'),
+      }]));
+    }
+  } catch (_) { /* 整次查询失败等同于未知，不改已有标记。 */ }
+  return new Map();
 }
 
-/** 统计本地库：N 首、总占用、几首失效。 */
+function applyLocalFileStates(states) {
+  let taskChanged = false;
+  for (const [path, row] of states) {
+    if (row.state === 'unknown' || row.state === taskAvailability.get(path)) continue;
+    taskAvailability.set(path, row.state);
+    taskChanged = true;
+  }
+  let libraryChanged = false;
+  for (const entry of DB.local || []) {
+    const row = states.get(entry?.path);
+    if (!row || row.state === 'unknown') continue;
+    const missing = row.state === 'missing';
+    if (!!entry.missing !== missing) { entry.missing = missing; libraryChanged = true; }
+    if (!missing && Number.isFinite(row.size) && entry.size !== row.size) { entry.size = row.size; libraryChanged = true; }
+  }
+  rebuildDlKeys();
+  if (libraryChanged) persistLater();
+  return taskChanged || libraryChanged;
+}
+
+async function checkLocalMissing() {
+  const paths = new Set((DB.local || []).filter(e => e?.path).map(e => e.path));
+  for (const t of dlTasks) if (t.status === 'done' && t.file && t.targetDir) paths.add(joinPath(t.targetDir, t.file));
+  applyLocalFileStates(await probeLocalPaths(paths));
+}
+
 function localStats() {
   const list = (DB.local || []).filter((e) => e && e.path);
   let bytes = 0;
@@ -6459,15 +6503,20 @@ function localWarnHTML() {
 }
 
 /** 「清理失效项」：把所有 missing 的条目从库里移除（不动磁盘 —— 反正也找不到）。 */
-function cleanLocalMissing() {
-  const before = (DB.local || []).length;
-  DB.local = (DB.local || []).filter((e) => e && !e.missing);
+async function cleanLocalMissing() {
+  const candidates = new Set((DB.local || []).filter(e => e?.missing));
+  if (!candidates.size) return;
+  const states = await probeLocalPaths(Array.from(candidates, e => e.path));
+  const changed = applyLocalFileStates(states);
+  const before = DB.local.length;
+  DB.local = DB.local.filter(e => !candidates.has(e) || states.get(e.path)?.state !== 'missing');
   const removed = before - DB.local.length;
-  if (!removed) return;
-  rebuildDlKeys();
-  persistLater();
-  renderAll();
-  toast(`已清理 ${removed} 首失效记录`);
+  if (removed) {
+    rebuildDlKeys();
+    persistLater();
+    toast(`已清理 ${removed} 首失效记录`);
+  }
+  if (removed || changed) renderAll();
 }
 
 /**
@@ -6685,6 +6734,7 @@ function renderAll() {
   }
   else if (currentView === 'favorites') renderFavorites();
   else if (currentView === 'my') { openMyPage(); }   // v2.12.4 批三：我的主页（async，自己管渲染）
+  else if (currentView === 'myfolder') renderMyFolder();
   else if (currentView === 'history') renderHistory();
   else if (currentView === 'stats') renderStats();   // v2.13.0：听歌统计
   else if (currentView === 'downloads') renderDownloads();
@@ -6694,6 +6744,7 @@ function renderAll() {
   else if (currentView.startsWith('playlist:')) renderPlaylist(currentView.split(':')[1]);
   else if (currentView === 'parsed') renderParsed();
 
+  if ($('queueMask').classList.contains('show')) renderQueueList($('queueSearch').value);
   // mini 展开态那块队列列表也跟着刷（不在 mini 里的话它直接返回，不做事）
   renderMiniList();
 }
@@ -8441,7 +8492,8 @@ function bindEvents() {
      ★ 整个 try 包住 —— 退出路径上任何异常都不许挡住窗口关闭。 */
   window.addEventListener('beforeunload', () => {
     try {
-      if (DB && typeof DB === 'object' && window.neko.storeSaveNow) window.neko.storeSaveNow(strippedArchive());
+      // 导入可能已经落盘但尚未回执，不能用还没发布新歌单的快照覆盖它。
+      if (!importingArchive && window.neko.storeSaveNow) window.neko.storeSaveNow(strippedArchive());
       if (queue && queue.tracks && window.neko.queueSaveNow) {
         window.neko.queueSaveNow({ tracks: queue.tracks, index: queue.index, name: queue.name });
       }
@@ -8532,14 +8584,10 @@ function bindEvents() {
   $('btnDownload').addEventListener('click', async () => {
     const t = currentBarTrack();
     if (!t || !t.bvid) { toast('先选一首歌吧'); return; }
+    if (!await resolveDownloadPart(t)) return;
     const task = taskForTrack(t);
-
-    // ★ v2.8.0 修订：判据用 isDownloaded(t)（绿勾的真实来源），不是"有没有已完成任务" ——
-    //   理由同行内按钮那条：清过 downloads.json 之后任务没了、本地库还在，绿勾仍然是绿的。
     if (isDownloaded(t)) {
-      // 已下好 → 在资源管理器里定位。★ v2.8.0 修订：先确认文件还在，
-      //   外部删掉的话改走"清记录 + 重新下载"（和行内按钮同一套，见 revealOrRedownload）
-      revealOrRedownload(t, task);
+      await revealOrRedownload(t);
       return;
     }
     if (task && (task.status === 'downloading' || task.status === 'queued')) {
@@ -8557,7 +8605,7 @@ function bindEvents() {
       renderAll();
       return;
     }
-    enqueueDownloads([t]);
+    await revealOrRedownload(t);
   });
 
   /* ---- v2.8.0：下载状态的三条推送 ----
@@ -8751,23 +8799,20 @@ function bindEvents() {
       if (act === 'fav') { toggleFav(track); return; }
       if (act === 'add') { addToPlaylist(track); return; }
       if (act === 'remove') { removeFromCurrent(track); return; }
-      // v2.8.0：下载这一首。已下载的再点一次 → 打开所在文件夹（和播放条那个按钮一致）
-      // ★ v2.8.0 修订：判据从"有没有一条已完成的任务"改成 **isDownloaded(track)**。
-      //   绿勾有两个来源（DB.local ∪ 已完成任务），只认任务的话会漏掉一整类情况：
-      //   用户清过 downloads.json / 重启过 / 任务记录没了，但本地库那条还在 ——
-      //   那时绿勾照样是绿的，可 taskForTrack 返回 null，就会一路掉到"重新入队"，
-      //   既不体检也不清记录（真机反馈里"绿勾一直在"的另一半就是这个）。
+      // 搜索行初次点下载也要先知道 CID，才能定位这一个分 P 的副本。
       if (act === 'download') {
+        if (!await resolveDownloadPart(track)) return;
         const task = taskForTrack(track);
         if (isDownloaded(track)) {
-          revealOrRedownload(track, task);      // 先确认文件还在，不在就清记录 + 重下
+          await revealOrRedownload(track);
         } else if (task && (task.status === 'downloading' || task.status === 'queued')) {
           currentView = 'downloads'; dlFilter = 'doing'; refreshDownloads().then(renderAll);
         } else {
-          enqueueDownloads([track]);
+          await revealOrRedownload(track);
         }
         return;
       }
+
       if (act === 'detail') {
         // 记下"来路"再跳走，详情页左上角才有得返回（连滚动位置一起还原）
         parsedOrigin = { view: currentView, label: viewLabel(), scroll: content().scrollTop };
@@ -8868,7 +8913,9 @@ function bindEvents() {
     // ---- v2.9.0：列表的「批量选择」----
     // 我喜欢 / 歌单：点一下进选择模式（再点退出）；详情页那个「批量下载」是另一回事，
     // 它把整个视频的曲目一次排进下载队列（那一页本来就是一个视频的全部曲目，没什么可选）。
-    if (id === 'btnSelectFav' || id === 'btnSelectPl' || id === 'btnSelectParsed') { toggleSelPick(); return; }
+    if (id === 'btnImportMyFolder') { importMyFolder(myFolderState); return; }
+    if (id === 'btnRetryFolder') { openMyFolder(myFolderState.id, myFolderState.name, myFolderState.page); return; }
+    if (id === 'btnSelectFolder' || id === 'btnSelectFav' || id === 'btnSelectPl' || id === 'btnSelectParsed') { toggleSelPick(); return; }
     if (id === 'btnSelPickAll') { selPickAll(); return; }
     if (id === 'btnSelPickNone') { selPickNone(); return; }
     // ★ v2.10.1：吸顶条里的「退出」。和顶部那颗开关走同一个函数（它本来就是"进/出"的开关），
@@ -10081,8 +10128,16 @@ function bindLyrics() {
         showLyricTip('还没有在放歌');
         return;
       }
-      const p = t.page > 1 ? `?p=${t.page}` : '';
       try {
+        let page = t.page;
+        if (!page && t.cid) {
+          const { pages = [] } = await api('videoInfo', t.bvid);
+          if (t !== queue.tracks[queue.index]) return;
+          const i = pages.findIndex(p => String(p.cid) === String(t.cid));
+          if (i < 0) { showLyricTip('找不到这首歌对应的视频分 P'); return; }
+          page = pages[i].page || i + 1;
+        }
+        const p = page > 1 ? `?p=${page}` : '';
         await api('openExternal', `https://www.bilibili.com/video/${t.bvid}/${p}`);
         toast('已在浏览器里打开');
       } catch (err) {
@@ -10425,7 +10480,7 @@ function currentTracksRaw() {
     return pl ? listSearchFilter(pl.tracks) : [];
   }
   // v2.12.5：我的主页点开的收藏夹（带分页，myFolderState 管状态）
-  if (currentView === 'myfolder' && myFolderState) return myFolderState.list;
+  if (currentView === 'myfolder' && myFolderState) return listSearchFilter(myFolderState.list);
   return searchResults;
 }
 
@@ -10457,13 +10512,19 @@ function viewLabel() {
  * 统一入口：先把合集摊平成真正的播放序列（跳过被禁用的单集），再交给 playTracks，
  * 并把来源界面的名字写进队列 —— 点整行 / 播放全部 / 发现 / UP 主页 / 解析页 / 我喜欢 / 歌单 全走这里。
  */
+let viewPlayRequest = 0;
 async function startFromView(tracks, index) {
   if (!tracks || !tracks.length) return;
+  const request = ++viewPlayRequest;
+  const playing = playSeq;
+  const name = viewLabel();
+  const source = { view: currentView };
   const seq = await buildSequence(tracks);
+  if (request !== viewPlayRequest || playing !== playSeq) return;
   if (!seq.list.length) { toast('这个列表里没有可播放的曲目'); return; }
   const at = seq.startOf[index];
   if (at < 0) { toast('这一行的曲目都被禁用了（在合集面板里可以重新启用）'); return; }
-  playTracks(seq.list, at, viewLabel(), { view: currentView });
+  playTracks(seq.list, at, name, source);
 }
 
 /** 收藏 / 取消收藏 */
@@ -10618,6 +10679,20 @@ async function boot() {
     DB.collectCovers = (DB.collectCovers && typeof DB.collectCovers === 'object') ? DB.collectCovers : {};
   } catch (e) {
     console.error('读取存档失败', e);
+    const dialog = document.createElement('dialog');
+    dialog.innerHTML = `<h2>无法读取本机存档</h2><p>原存档已保留。请检查文件权限或恢复备份后重试。</p>
+      <button class="ghost-btn" data-open>打开数据目录</button> <button class="primary-btn" data-retry>重新读取</button>
+      <button class="ghost-btn" data-quit>退出</button>`;
+    document.body.append(dialog);
+    dialog.addEventListener('cancel', ev => ev.preventDefault());
+    dialog.querySelector('[data-open]').onclick = () => api('openArchiveDir').catch(err => toast(err.message));
+    dialog.querySelector('[data-retry]').onclick = () => location.reload();
+    dialog.querySelector('[data-quit]').onclick = () => window.neko.closeChoice('quit', false);
+    window.neko.onPrepareClose(() => window.neko.closeReady(true));
+    window.neko.onAskClose(() => window.neko.closeChoice('quit', false));
+    window.neko.closeHandlersReady?.();
+    dialog.showModal();
+    return;
   }
 
   // 2) 补好外观设置，并把它刷到界面上（主题、背景、毛玻璃）
@@ -10651,7 +10726,7 @@ async function boot() {
         name: q.name || '',
         source: null,   // 来源不恢复：那个页面重启后不存在了，留着只会让「定位」跳到空页
       };
-      reshuffle(queue.index);   // 随机模式下把牌先洗好，点播放就能接着随机下去
+      ensureShuffleQueue();   // 只恢复队列和停留位置，随机轮次与开播历史从头开始
     }
   } catch (e) {
     /* ★ 这里只能 console.log，不能 console.error ——
@@ -10664,6 +10739,7 @@ async function boot() {
 
   // 3) 绑事件
   bindEvents();
+  window.neko.closeHandlersReady?.();
 
   // 3.5) v2.8.0：下载。先把「已下载」的 key 集合算出来（行内绿勾要用），
   //   再拉一次任务表（环形进度、侧栏角标要用）。
@@ -10672,13 +10748,9 @@ async function boot() {
   rebuildDlKeys();
   await refreshDownloads();
   // ★ v2.8.0 修订：启动时给本地库做一次失联体检 —— 用户在资源管理器里删过文件的话，
-  //   这里就该把失效记录剔掉，免得第一次画出来就是一排假绿勾。
+  //   只更新缺失标记，并让下载状态和磁盘对齐。
   //   force=true：开机这一次不受 60 秒节流限制（上一次会话的时间戳早就过期了）。
   await sweepMissingLocal(true);
-  // ★ v2.8.0 批次 B：本地库（导入的文件）也体检一次 —— 只**标记**失效，不删记录。
-  //   本地库里没东西时它内部会立刻返回，几乎零成本。
-  await checkLocalMissing();
-
   // 4) 画界面
   renderAll();
 

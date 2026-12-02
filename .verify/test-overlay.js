@@ -25,7 +25,10 @@ const say = (m) => fs.appendFileSync(REPORT, m + '\n');
 const finish = (code) => { say('退出码 ' + code); setTimeout(() => process.exit(code), 120); };
 
 // boot() 只会用到存档读取，其余通道返回空实现即可
-ipcMain.handle('store:load', () => ({ playlists: [], favorites: [], history: [], settings: {}, lastTrack: null }));
+ipcMain.handle('store:load', () => ({ ok: true, data: { playlists: [], favorites: [], history: [], settings: {}, lastTrack: null } }));
+for (const channel of ['queue:load', 'cache-collect:load', 'store:save']) ipcMain.handle(channel, () => ({ ok: true, data: null }));
+ipcMain.handle('bili:search', () => ({ ok: true, data: { list: [], total: 0 } }));
+require('./stub-download-ipc')();
 ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: false }));
 ipcMain.handle('cookie:get', () => ({ ok: true, data: '' }));
 ipcMain.handle('bili:subtitle', () => ({ ok: false, error: '测试环境不给字幕', reason: 'none' }));

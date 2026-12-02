@@ -38,6 +38,7 @@ contextBridge.exposeInMainWorld('neko', {
 
   // ---------- 设置 ----------
   // 填写自己的 B 站登录 Cookie（填了能大幅减少"被限流"）
+  openArchiveDir: () => ipcRenderer.invoke('store:openDir'),
   cookieGet: () => ipcRenderer.invoke('cookie:get'),
   cookieSet: (text) => ipcRenderer.invoke('cookie:set', text),
 
@@ -57,6 +58,7 @@ contextBridge.exposeInMainWorld('neko', {
   winMax:   () => ipcRenderer.send('win-max'),     // 最大化 / 还原（切换）
   winClose: () => ipcRenderer.send('win-close'),   // 请求关闭（主进程会先等待本地数据保存完成）
   closeReady: (ok) => ipcRenderer.send('win:close-ready', !!ok),
+  closeHandlersReady: () => ipcRenderer.send('win:close-handlers-ready'),
   onPrepareClose: (cb) => ipcRenderer.on('win:prepare-close', () => cb()),
 
   // 主进程告诉我们窗口现在是被最大化还是还原了（双击标题栏也会触发），

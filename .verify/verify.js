@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
-const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
+const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8').replace(/\r\n/g, '\n');
 
 /* 检查前先把注释挖掉，只留下"真正会跑起来的代码"。
    否则注释里举例说明用的字符（比如"以前这里是 🔍，现在换成 SVG"）
@@ -401,7 +401,7 @@ if (!/data-view="my"/.test(html) || !/id="i-user"/.test(html)) {
 } else ok('我的主页：入口 / 渲染 / 总数分页 / 返回链路齐全，导入功能原样保留');
 /* v2.12.5 Neo 抓的：收藏夹只加载第一页 30 条、没有总数和分页。
    favMedias 早就返回 total，分页条组件 paginationHTML 也是现成的 —— 搬就是了。 */
-if (!/paginationHTML\(st\.page, totalPages\)/.test(appjs) || !/myFolderState\.total = res\.total/.test(appjs)) {
+if (!/paginationHTML\(st\.page, totalPages\)/.test(appjs) || !/st\.total = res\.total/.test(appjs)) {
   err('收藏夹浏览视图没有接上总数和分页（又只搬了一半）');
 } else ok('收藏夹浏览视图带总数 + 分页条（paginationHTML 复用现有组件）');
 /* 歌单拖动：手柄（hover 浮现）+ 重排 + 持久化，行为在 test-round30 里实测。 */
@@ -422,7 +422,7 @@ if (!/app\.setPath\('userData',\s*STABLE_USER_DATA_DIR\)/.test(mainjs) || !/path
 } else ok('本地数据目录固定在 %APPDATA%\\neko-music');
 if (!/function migrateKnownUserFiles\(\)/.test(mainjs) || !/if \(!fs\.existsSync\(to\) && fs\.existsSync\(from\)\) fs\.copyFileSync/.test(mainjs) || !/fs\.cpSync\(oldBg, newBg/.test(mainjs)) {
   err('旧用户数据迁移缺失 —— 固定目录后可能读不到原有存档 / Cookie / 背景');
-} else ok('旧存档、Cookie、背景仅复制到稳定目录，不覆盖也不删除原文件');
+} else ok('旧目录的 Cookie 和背景只复制缺失文件，主存档读取旧位置作为回退');
 /* ★ 存档读写的真凶：store:load / store:save 返回的是 {ok, data} 外壳。
    界面若直接调 window.neko.loadData() 而不走 api() 解包，DB 会变成外壳对象，
    DB.settings 是 undefined —— 每次启动都读不到存档、全变默认，"设置像从没保存过"。 */
@@ -437,7 +437,7 @@ if (/window\.neko\.(loadData|saveData)\(/.test(appCode)) {
 if (!/mainWindow\.on\('close',[\s\S]*?requestMainWindowClose\(\)/.test(mainjs) || !/win:prepare-close/.test(preload) || !/flushPersistence\(\)[\s\S]*?closeReady\(saved\)/.test(appjs)) {
   err('关闭路径没有等待渲染端 flush 保存 —— 窗口关闭时 300ms 防抖写入可能丢失');
 } else ok('关闭按钮 / Alt+F4 都等待最后一次存档成功再退出');
-if (!/JSON\.parse\(JSON\.stringify\(strippedArchive\(\)\)\)/.test(appjs) || !/function strippedArchive/.test(appjs) || !/return false/.test(appjs) || !/toast\('本机保存失败：'/.test(appjs)) {
+if (!/const data = strippedArchive\(\)[\s\S]*?const snapshot = JSON\.parse\(JSON\.stringify\(data\)\)/.test(appjs) || !/function strippedArchive/.test(appjs) || !/return false/.test(appjs) || !/toast\('本机保存失败：'/.test(appjs)) {
   err('保存没有快照 / 失败反馈 —— 用户仍可能无提示地丢失本机数据');
 } else ok('保存使用快照，失败会给出可见提示（关窗失败也不会把窗口卡住）');
 if (!/\.workbuddy\//.test(gitignore) || !/node_modules\//.test(gitignore) || !/同步到GitHub\.bat/.test(gitignore)) {
@@ -1183,29 +1183,11 @@ console.log('\n[31] 播放模式：一个按钮切换四种：');
   else if (!/playMode === 'shuffle'\)/.test(appjs)) err('随机播放没有读 playMode');
   else ok('单曲循环 / 随机播放都读同一个 playMode（不会两套状态打架）');
 
-  /* v2.12.4：随机播放必须是"洗牌"，不能是"每次独立随机"。
-     ★ 反向断言在这儿最值钱：用户原话是"队列一千多歌，两小时听到很多重复"，
-       根因就是 `Math.floor(Math.random() * n)` —— 有放回随机，短期必然重复。
-       这写法太顺手，不留个断言很容易哪天被人"顺手改回去"。
-     ★ 这里不用 bodyOf（它定义在第 62 类的块里，这个作用域拿不到），
-       用"从函数签名截到最近的顶格 }"的方式切 next 的函数体。 */
-  if (!/function reshuffle\(/.test(appjs)) err('没有 reshuffle() —— 随机播放退回逐次随机了？');
-  else ok('有 reshuffle()：随机播放按洗牌表走');
-  {
-    const m = appjs.match(/function next\(step\) \{([\s\S]*?)\n\}/);
-    const fn = m ? m[1] : '';
-    if (!fn) err('切不出 next() 的函数体（签名变了？检查这条断言）');
-    else if (/Math\.random\(\)/.test(fn))
-      err('★ ★ next() 的随机分支又用 Math.random 了 —— 有放回随机，一轮之内会重复');
-    else if (!/shuffleOrder\.indexOf\(queue\.index\)/.test(fn))
-      err('★ next() 没按洗牌表取下一首');
-    else ok('★ ★ 反向断言：next() 不再逐次 Math.random，而是查洗牌表');
-  }
-  if (!/const SHUFFLE_RECENT_MAX = \d+/.test(appjs)) err('没有「最近播过」的上限常量（换轮时会扎堆）');
-  else ok('有 shuffleRecent 上限 —— 换轮重洗时把刚听过的挪到后面');
-  if (!/if \(changed && m\.id === 'shuffle'\) reshuffle\(queue\.index\)/.test(appjs))
-    err('切到随机模式时没有立刻洗牌');
-  else ok('切到随机模式立刻洗牌，并把正在播的那首钉在第一位');
+  // 固定随机源，调用真正的播放流程验证随机轮次、队列变更和开播历史。
+  const shuffleCheck = require('node:child_process').spawnSync(process.execPath,
+    [path.join(__dirname, 'check-shuffle.js')], { encoding: 'utf8' });
+  if (shuffleCheck.status !== 0) err('随机播放行为回归失败：' + (shuffleCheck.stderr || shuffleCheck.error));
+  else ok(shuffleCheck.stdout.trim());
 
   // 模式要记住
   if (!/playMode: 'list'/.test(appjs)) err('DEFAULT_SETTINGS 里没有 playMode 的默认值');
@@ -1782,7 +1764,7 @@ console.log('\n[45] 性能 · 每帧重算的路径已拿掉 ｜ 播放请求的
      旧代码会弹「播放失败」、还会 900ms 后自动跳下一首（莫名跳歌）。 */
   // playAt 的函数体（下面多条断言都要用，先抠出来）
   const playAtBody = (() => {
-    const m = /async function playAt\(index\)\s*\{([\s\S]*?)\n\}/.exec(appjs);
+    const m = /async function playAt\([^\n)]*\)\s*\{([\s\S]*?)\n\}/.exec(appjs);
     return m ? m[1] : '';
   })();
   if (!playAtBody) err('抠不出 playAt 的函数体（播放健壮性的断言没法验）');
@@ -1808,7 +1790,7 @@ console.log('\n[45] 性能 · 每帧重算的路径已拿掉 ｜ 播放请求的
     err('没有 cleanPlayError：真失败时会把 Chromium 附的媒体地址一起弹出来（又长又难看）');
   else ok('真失败时剪掉消息末尾的媒体地址再弹提示');
 
-  const gates = (playAtBody.match(/if \(seq !== playSeq\) return;/g) || []).length;
+  const gates = (playAtBody.match(/if \(seq !== playSeq(?: \|\| attempt\.failed)?\) return;/g) || []).length;
   if (gates < 3) err(`playAt 里的"过期就放弃"闸门只有 ${gates} 处（应当 ≥3：补 cid 后 / 取地址后 / play 后）`);
   else ok(`playAt 里有 ${gates} 处"过期就放弃"的闸门（旧的播放请求不会再来抢播放器）`);
 
@@ -1816,7 +1798,8 @@ console.log('\n[45] 性能 · 每帧重算的路径已拿掉 ｜ 播放请求的
     err('playAt 把"被打断"当成真失败了（会弹「播放失败」+ 莫名跳歌）');
   else ok('playAt 把"被打断"静默忽略，不再误报、不再误跳');
 
-  if (!/if \(seq === playSeq\) next\(1\);/.test(playAtBody))
+  const skipBody = (appjs.match(/function skipFailedTrack\([^\n)]*\) \{([\s\S]*?)\n\}/) || [])[1] || '';
+  if (!/skipFailedTrack\(seq, 900\)/.test(playAtBody) || !/if \(seq !== playSeq/.test(skipBody))
     err('自动跳下一首没有序号闸门（过期的失败也会带着跳歌）');
   else ok('自动跳下一首只在"还是当前这一次播放"时才跳');
 
@@ -3193,28 +3176,6 @@ console.log('\n[57] 两个新问题的修复（v2.8.0 修订二）：');
 {
   /* ============ 问题 A：失联文件体检 ============ */
 
-  // ① 必须有体检函数，且**真的去问了磁盘**（不能又是纯字符串）
-  if (!/async function sweepMissingLocal\(/.test(appjs))
-    err('★ app.js 没有 sweepMissingLocal —— 外部删文件后绿勾一直是绿的（根因：rebuildDlKeys 从不查磁盘）');
-  else ok('★ 有 sweepMissingLocal（失联文件批量体检）');
-  if (!/async function localFileAlive\(/.test(appjs))
-    err('★ app.js 没有 localFileAlive —— 点绿勾那一刻没法确认文件还在不在');
-  else ok('★ 有 localFileAlive（单条即时体检）');
-  if (!/api\('localStat'/.test(appjs))
-    err('★ 体检没有调 localStat（现成的 local:stat，main.js:1232）—— 没查磁盘等于没体检');
-  else ok('★ 体检走 localStat（现成的 local:stat IPC）');
-  if (!/alive\.set\(String\(r\.path\), r\.exists === true\)/.test(appjs))
-    err('体检没有按 exists 真假建表 —— "命中的算活着、缺失的剔掉"这条判据不清');
-  else ok('★ 按 exists 真假建表（exists === true 才算活着）');
-
-  // ② 反向断言：体检**不能**在查询失败时误删用户记录
-  if (!/const exists = alive\.has\(String\(e\.path\)\) \? alive\.get\(String\(e\.path\)\) : true/.test(appjs))
-    err('★ 体检没有"查不到就当它还活着"的兜底 —— 一次查询遗漏会误删用户明明还在的下载记录');
-  else ok('★ 反向断言：批量体检查不到时不删（宁可多留一个绿勾，也不误删真记录）');
-  if (!/catch \(err\) \{[\s\S]{0,220}return true;[\s\S]{0,40}\}/.test(appjs.slice(appjs.indexOf('async function localFileAlive'))))
-    err('★ localFileAlive 出错时不是返回 true（当它还在）—— 一次 IPC 异常就会把用户的绿勾打掉');
-  else ok('★ 反向断言：单条检查出错时返回 true（不因一次异常误判"文件没了"）');
-
   // ③ 体检必须挂进启动流程（在 renderAll 之前，否则第一次画出来就是假绿勾）
   {
     const bootBlock = (appjs.match(/async function boot\(\)[\s\S]*?\n\}/) || [''])[0];
@@ -3236,7 +3197,7 @@ console.log('\n[57] 两个新问题的修复（v2.8.0 修订二）：');
   // ⑤ 反向断言：判据必须是 isDownloaded，不能只看"有没有已完成任务"
   {
     // 拿到行内按钮那个分支
-    const branch = (appjs.match(/if \(act === 'download'\)[\s\S]{0,420}?\n\s{6}\}/) || [''])[0];
+    const branch = (appjs.match(/if \(act === 'download'\)[\s\S]*?\n {6}\}/) || [''])[0];
     if (!/if \(isDownloaded\(track\)\)/.test(branch))
       err('★ 行内下载按钮的判据不是 isDownloaded(track) —— 清过 downloads.json 之后' +
           '任务没了、本地库还在，绿勾照绿，却会一路掉到"重新入队"（既不清记录也不体检）');
@@ -3257,21 +3218,6 @@ console.log('\n[57] 两个新问题的修复（v2.8.0 修订二）：');
     else ok('★ 反向断言：播放条按钮也不再只认"已完成任务"');
   }
 
-  // ⑥ 反向断言：重下之前必须先把"已完成任务"那条删掉，否则被 skipExisting 拦下
-  if (!/api\('downloadRemove', \[t\.id\], false\)/.test(appjs))
-    err('★ 清失效任务时没调 downloadRemove —— 主进程那份 downloads.json 里的"已完成"记录还在，' +
-        '重下会被 skipExisting 拦下来说"本地已有"，用户看到的是"点了没反应"');
-  else ok('★ 清失效任务时调了 downloadRemove（否则重下会被 skipExisting 拦下）');
-  // ★ 要查到 revealOrRedownload 内部那一处（不是别处的 downloadList）——
-  //   先切出这个函数的函数体再查，否则别处也有 downloadList，断言就永远"响"。
-  {
-    const fnStart = appjs.indexOf('async function revealOrRedownload(');
-    const fnBody = fnStart < 0 ? '' : appjs.slice(fnStart, fnStart + 2600);
-    if (!/api\('downloadList'\)/.test(fnBody))
-      err('★ 清失效任务时没有回查 downloadList —— 只看界面镜像的话，镜像为空时清不掉主进程那条');
-    else ok('★ 清失效任务时回查 downloadList（镜像为空也能清掉主进程那条）');
-  }
-
   // ⑦ 节流：别每次切视图都摸盘
   // ★ 必须查到**主动作**那一行（`if (!force && ...)`），不能只 grep 到
   //   `now - localSweepAt < 60000` —— 把条件改成 `false && ...` 时那个子串还在，
@@ -3279,6 +3225,8 @@ console.log('\n[57] 两个新问题的修复（v2.8.0 修订二）：');
   if (!/if \(!force && now - localSweepAt < 60000\) return 0;/.test(appjs))
     err('★ 体检没有 60 秒节流（或闸门被短路了）—— 每次切视图都发一轮 IPC 问磁盘，纯浪费');
   else ok('★ 体检有 60 秒节流（切视图不会每次都摸盘）');
+
+
 
   /* ============ 问题 B：播放断流自愈 ============ */
 
@@ -3374,8 +3322,8 @@ console.log('\n[57] 两个新问题的修复（v2.8.0 修订二）：');
     {
       const gStart = appjs.indexOf('async function onStartGuardTimeout(');
       const gBody = gStart < 0 ? '' : appjs.slice(gStart, gStart + 900);
-      if (!/next\(1\)/.test(gBody))
-        err('★ 看门狗重试后仍然失败时没有 next(1) —— 用户只能对着一个哑巴播放器干等');
+      if (!/skipFailedTrack\(seq\)/.test(gBody))
+        err('★ 看门狗重试后仍然失败时没有自动跳转 —— 用户只能对着一个哑巴播放器干等');
       else ok('★ 看门狗重试一次还不行就跳下一首（不会干等）');
     }
     // 开播还没播起来时的那次 waiting 不许重载（否则每首歌多取一次地址）
@@ -3448,7 +3396,7 @@ console.log('\n[58] 批次 B：本地歌曲视图与导入（v2.8.0）：');
 
   /* ---- ② playAt 的本地歌分支 ---- */
   {
-    const fn = (appjs.match(/async function playAt\(index\)[\s\S]*?\n\}/) || [''])[0];
+    const fn = (appjs.match(/async function playAt\([^\n)]*\)[\s\S]*?\n\}/) || [''])[0];
     if (!fn) err('★ 找不到 playAt');
     else ok('有 playAt()');
     if (!/if \(track\.localPath\)/.test(fn))
@@ -3522,13 +3470,13 @@ console.log('\n[58] 批次 B：本地歌曲视图与导入（v2.8.0）：');
     err('★ 没有 checkLocalMissing() —— 导入的文件被挪走后列表不会标失效');
   else ok('★ 有 checkLocalMissing()（本地库失联检测）');
   {
-    const fn = (appjs.match(/async function checkLocalMissing\(\)[\s\S]*?\n\}/) || [''])[0];
+    const fn = (appjs.match(/function applyLocalFileStates\(states\)[\s\S]*?\n\}/) || [''])[0];
     // 反向断言：检测**只标记不删**（删了用户得重新导入一遍）
     if (/DB\.local\s*=\s*DB\.local\.filter/.test(fn))
       err('★ checkLocalMissing 里在删 DB.local —— 本地库体检只该**标记**失效，不该删记录（用户可能只是换了盘符）');
     else ok('★ 反向断言：checkLocalMissing 只标记 missing，不删记录');
     // 查不到这条 → 当它还在（别误标）
-    if (!/const miss = r \? r\.exists !== true : false;/.test(fn))
+    if (!/if \(!row \|\| row\.state === 'unknown'\) continue;/.test(fn))
       err('★ checkLocalMissing 没有"查不到这条就当它还在"的兜底 —— 一次查询遗漏会误标一整批');
     else ok('★ 查不到当还在（不因查询遗漏误标失效）');
   }
@@ -3543,7 +3491,7 @@ console.log('\n[58] 批次 B：本地歌曲视图与导入（v2.8.0）：');
   if (!/dlOpBtn\('play', '播放'/.test(appjs))
     err('★ 下载管理页的"已完成"行没有「播放」按钮 —— 批次 A 压着的这颗现在该接上了');
   else ok('★ 下完的歌在下载管理页能直接播（dlOpBtn(\'play\')）');
-  if (!/else if \(act === 'play'\)\s*\{ dlPlayTask\(t\); return; \}/.test(appjs))
+  if (!/else if \(act === 'play'\)\s*\{ await dlPlayTask\(t\); return; \}/.test(appjs))
     err('★ handleDlAction 里没有 play 分支 —— 点了没反应');
   else ok('★ handleDlAction 已接 play 分支');
   if (!/function dlPlayTask\(t\)/.test(appjs))
@@ -4218,7 +4166,7 @@ console.log('\n[62] v2.10.0 · 吸顶 + 拖选 + 禁选文字 + 搜索 + 定位�
   if (!/function playTracks\(tracks, startIndex = 0, name = '', source = null\)/.test(appjs))
     err('★ playTracks 没有 source 参数 —— 队列不知道"这次是从哪个列表点进来的"，定位就无从谈起');
   else ok('★ playTracks 记了来源 source');
-  if (!/playTracks\(seq\.list, at, viewLabel\(\), \{ view: currentView \}\)/.test(appjs))
+  if (!/const source = \{ view: currentView \};[\s\S]*?playTracks\(seq\.list, at, name, source\)/.test(appjs))
     err('★ startFromView 没把当前视图传给 playTracks');
   else ok('★ startFromView 传了 { view: currentView }');
   if (!/function locateCurrentTrack\(\)/.test(appjs) || !/function locateCanRestore\(view\)/.test(appjs))

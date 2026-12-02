@@ -2,7 +2,7 @@
 
 **交付范围**　前六批覆盖 2.14.0 的六个已复现问题。第七、八批补充「我的主页」工具条与随机播放体验。后续版本另排凭据存储、大曲库启动、Electron 升级三项工作。本文依据同一工作区上一轮代码审查及其中的临时目录、模拟存档、请求乱序和 CI 负控结果。
 
-**实施方式**　主进程负责文件和存档，渲染进程负责展示，沿用现有 preload IPC 和测试夹具。每批单独做一次“重现失败 → 最小修改 → 验收通过”。建议按表中顺序实施，方便定位回归和单独撤回。代理或远程 API 同时在途最多 2 个，默认串行。业务测试用本地响应和临时目录。
+**实施方式**　主进程负责文件和存档，渲染进程负责展示，沿用现有 preload IPC 和测试夹具。每批单独做一次“重现失败 → 最小修改 → 验收通过”。建议按表中顺序实施，方便定位回归和单独撤回。独立任务可并行，桌面回归逐项运行。业务测试用本地响应和临时目录。
 
 | 顺序 | 优先级 | 交付项 | 放行条件 |
 | --- | --- | --- | --- |
@@ -56,7 +56,7 @@
 
 ## 5. 防止迟到的搜索覆盖当前界面
 
-涉及 `src/ui/app.js` 的 `doSearch/renderSearch`、回车、翻页和排序切换事件。增加离屏测试 `.verify/test-search-order.js`，用两个可手工 resolve/reject 的 Promise 控制顺序，并通过实际输入框提交。
+涉及 `src/ui/app.js` 的 `doSearch/renderSearch`、回车、翻页和排序切换事件。增加离屏测试 `.verify/test-reliability-ui.js`，用两个可手工 resolve/reject 的 Promise 控制顺序，并通过实际输入框提交。
 
 - [ ] 先搜甲再搜乙，先返回乙再返回甲。断言标题、结果标题和点击后的曲目全部属于乙。再令甲失败，乙的界面应保持原样。
 - [ ] 每次 `doSearch` 生成递增请求序号，并快照关键词、页码和排序。成功或失败分支在更新结果和 DOM 前，检查请求序号及 `currentView === 'search'`。验证搜索中切到歌单时，晚回的成功或错误均不能改写该页。
@@ -70,7 +70,7 @@
 
 - [ ] 同一 BV 建两页不同 cid，记录 P2，保存后重载，点击榜单 P2。期望 `audioUrl` 收到第二个 cid，并显示第二集标题。再加没有 `cid/page` 字段、但键为 `BV…|222` 的旧档夹具。
 - [ ] 对新记录传递并保存 `cid` 和 `page`。重建时先读字段，旧记录从已有键尾读合法正整数 `cid`。分集序号无法推断时只依靠已恢复的 cid 播放。保留本地 `l:` 路径及旧单集无 cid 的解析方式。
-- [ ] 验收两集统计分别累计、重启后各播各的集。纯 Node 断言存储往返，在新增的 `.verify/test-stats-parts-play.js` 离屏测试中截获真实调用的 `audioUrl` 参数。回归本地歌曲榜单和首次解析单集。
+- [ ] 验收两集统计分别累计、重启后各播各的集。纯 Node 断言存储往返，在新增的 `.verify/test-reliability-ui.js` 离屏测试中截获真实调用的 `audioUrl` 参数。回归本地歌曲榜单和首次解析单集。
 
 ## 7. 补齐「我的主页」及收藏夹详情工具条
 
@@ -111,7 +111,7 @@
 新增测试的文件名见前面各批。以下命令用于实现对应测试之后的 Windows 本地验收。纯 Node 步骤逐项断言退出码，任一失败即停止。
 
 ```powershell
-$nodeChecks = @('check-verify-exit','test-round18','check-archive-store','check-stats-parts')
+$nodeChecks = @('check-verify-exit','check-download-paths','test-round18','check-archive-store','check-offline-library','check-search-order','check-stats-parts','check-shuffle')
 foreach ($check in $nodeChecks) {
     node ".verify/$check.js"
     if ($LASTEXITCODE -ne 0) { throw "$check 失败，退出码 $LASTEXITCODE" }
@@ -123,7 +123,7 @@ foreach ($check in $nodeChecks) {
 ```powershell
 Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 $runtime = (Resolve-Path 'node_modules/electron/dist/electron.exe').Path
-$desktopChecks = @('test-persist','test-round20','test-round32','test-search-order','test-stats-parts-play')
+$desktopChecks = @('test-persist','test-round20','test-round32','test-reliability-ui','test-archive-close','test-my-folders','test-round6','test-round28')
 foreach ($check in $desktopChecks) {
     $spec = (Resolve-Path ".verify/$check.js").Path
     $proc = Start-Process -FilePath $runtime -ArgumentList ('"{0}"' -f $spec) -WindowStyle Hidden -Wait -PassThru

@@ -546,6 +546,7 @@ async function getFavMedias(mediaId, pn = 1) {
     list: medias.map((m) => ({
       bvid: m.bvid,
       title: m.title,
+      author: m.upper?.name || '',
       cover: toHttps(m.cover),
       duration: m.duration,
       page: 1,

@@ -548,6 +548,10 @@ body.glass-prebake.has-imgbg .player {
 }
 .block-title { font-size: 18px; font-weight: 700; }
 .block-sub { font-size: 12.5px; color: var(--muted); }
+.folder-head.block-head { display: grid; gap: 10px; }
+.folder-head .block-title { margin-top: 8px; overflow-wrap: anywhere; }
+.folder-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.folder-tools .prompt-input, .folder-tools .bh-search.open { flex: 1 1 180px; max-width: 320px; }
 .block-actions { display: flex; gap: 8px; }
 
 /* v2.13.0：搜索结果页的「已按相关度重排 / 按 B 站原序」小切换。

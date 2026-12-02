@@ -95,6 +95,7 @@ const DL_TASKS = [
   { id: 'dl_test1', key: 'BV1song0001:7', bvid: 'BV1song0001', cid: 7, page: 1,
     title: '大鱼', author: '周深', cover: '', duration: 312,
     status: 'done', received: 4211000, total: 4211000, speed: 0,
+    targetDir: 'C:\\测试\\下载',
     file: '周深 - 大鱼.m4a', coverFile: '', error: '', createdAt: 1, finishedAt: 2 },
   { id: 'dl_test2', key: 'BV1song0002:7', bvid: 'BV1song0002', cid: 7, page: 1,
     title: '起风了', author: '买辣椒也用券', cover: '', duration: 325,
@@ -138,7 +139,7 @@ app.whenReady().then(async () => {
       { id: 'pl-b', name: '深夜爵士', tracks: [] },
     ];
     searchKeyword = '测试';
-    searchResults = ${JSON.stringify(SEARCH)};
+    searchStatus = 'ready'; searchResults = ${JSON.stringify(SEARCH)};
     currentView = 'search';
     renderSearch();
     renderPlaylistSidebar();
@@ -247,7 +248,7 @@ app.whenReady().then(async () => {
   await evalJS(`window.next = () => {}; true`);
   await evalJS(`(() => {
     currentView = 'search';
-    searchResults = ${JSON.stringify(SEARCH)};
+    searchStatus = 'ready'; searchResults = ${JSON.stringify(SEARCH)};
     renderSearch();
     playTracks(searchResults.slice(), 0, '测试队列');
     return queue.tracks.length;
@@ -310,7 +311,7 @@ app.whenReady().then(async () => {
   await sleep(250);
 
   /* ---------- 7) 点作者名 → UP 主页 ---------- */
-  await evalJS(`(() => { currentView = 'search'; searchResults = ${JSON.stringify(SEARCH)}; renderSearch(); return true; })()`);
+  await evalJS(`(() => { currentView = 'search'; searchStatus = 'ready'; searchResults = ${JSON.stringify(SEARCH)}; renderSearch(); return true; })()`);
   await sleep(150);
   const linkInfo = await evalJS(`(() => {
     const a = document.querySelector('#content .track[data-i="0"] .a-link');
@@ -363,7 +364,7 @@ app.whenReady().then(async () => {
   /* 把鼠标停在某一行的 ＋ 上：行内图标按钮和悬停提示都要真的出来 */
   await evalJS(`(() => { closePrompt(null); return true; })()`);
   await sleep(250);
-  await evalJS(`(() => { currentView = 'search'; searchResults = ${JSON.stringify(SEARCH)}; renderSearch(); return true; })()`);
+  await evalJS(`(() => { currentView = 'search'; searchStatus = 'ready'; searchResults = ${JSON.stringify(SEARCH)}; renderSearch(); return true; })()`);
   await sleep(150);
   const addPos = await centerOf('#content .track[data-i="0"] .op-ic[data-act="add"]');
   win.webContents.sendInputEvent({ type: 'mouseMove', x: addPos.x, y: addPos.y });
@@ -657,13 +658,14 @@ app.whenReady().then(async () => {
     if (beforeA.done && beforeA.icon === '#i-check') ok('（前置）外部删文件前这首歌是绿勾');
     else bad('前置条件不成立：' + JSON.stringify(beforeA));
 
-    // 点它 —— 应该：发现文件没了 → 清记录 → 变回下载箭头 → 重新入队
+    // 点它 —— 应该：发现文件没了 → 保留记录并标记失效 → 重新入队
     await evalJS(`document.querySelector('#content .track [data-act="download"]').click()`);
     await sleep(1500);
     const afterA = await evalJS(`(() => {
       currentView = 'search'; searchKeyword = '测试'; renderAll();
       const b = document.querySelector('#content .track [data-act="download"]');
       return { localLen: (DB.local || []).length,
+               missing: !!DB.local[0]?.missing,
                dlKeys: [...dlKeys],
                done: b ? /\\bdone\\b/.test(b.className) : null,
                icon: b ? (b.querySelector('use') || {}).getAttribute('href') : '' };
@@ -673,9 +675,9 @@ app.whenReady().then(async () => {
     say('  点击后 DB.local=' + afterA.localLen + '，dlKeys=' + JSON.stringify(afterA.dlKeys)
         + '，按钮=' + afterA.icon);
     say('  重新入队的曲目 = ' + JSON.stringify(sentAdd.map((l) => l.map((t) => t.bvid + ':' + t.cid))));
-    if (afterA.localLen === 0 && afterA.dlKeys.length === 0 && afterA.done === false
+    if (afterA.localLen === 1 && afterA.missing && afterA.dlKeys.length === 0 && afterA.done === false
         && afterA.icon === '#i-download' && sentAdd.length > 0)
-      ok('★ 外部删文件后点绿勾 → 清掉失效记录、绿勾变回下载箭头、并重新入队');
+      ok('★ 外部删文件后点绿勾 → 标记记录失效、绿勾变回下载箭头、并重新入队');
     else bad('问题 A 没修好：' + JSON.stringify({ afterA, sentAdd }));
     dlStub.setLocalMissing(false);           // 复位，别影响后面的用例
 
@@ -708,7 +710,7 @@ app.whenReady().then(async () => {
     const healProbe = await evalJS(`(async () => {
       window.next = () => {};                      // 别让兜底真的跳歌
       currentView = 'search'; searchKeyword = '测试';
-      searchResults = [{ bvid: 'BV1song0001', cid: 7, page: 1, title: '大鱼', author: '周深', cover: '', duration: 312 }];
+      searchStatus = 'ready'; searchResults = [{ bvid: 'BV1song0001', cid: 7, page: 1, title: '大鱼', author: '周深', cover: '', duration: 312 }];
       renderAll();
       playTracks(searchResults.slice(), 0, '断流测试');
       return true;

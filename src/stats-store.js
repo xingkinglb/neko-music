@@ -72,6 +72,8 @@ function load(file) {
           author: String(v.author || ''),
           cover: String(v.cover || ''),
           bvid: String(v.bvid || ''),
+          cid: num(v.cid),
+          page: num(v.page),
           // v2.13.1：本地歌（key 以 'l:' 开头）没有 bvid，靠这一项才能还原成可播的 track
           localPath: String(v.localPath || ''),
           mid: num(v.mid),
@@ -144,6 +146,8 @@ function record(data, entry, kind) {
     if (entry.author) t.author = String(entry.author);
     if (entry.cover)  t.cover  = String(entry.cover);
     if (entry.bvid)   t.bvid   = String(entry.bvid);
+    if (num(entry.cid)) t.cid = num(entry.cid);
+    if (num(entry.page)) t.page = num(entry.page);
     if (entry.localPath) t.localPath = String(entry.localPath);
     if (num(entry.mid)) t.mid  = num(entry.mid);
     t.sec += sec;

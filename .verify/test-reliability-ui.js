@@ -1,0 +1,83 @@
+const assert = require('node:assert/strict');
+const {app,BrowserWindow,ipcMain,session} = require('electron');
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'neko-recovery-'));
+app.setPath('userData',root); app.disableHardwareAcceleration();
+const file = path.join(root, 'library.json');
+const archive = require('../src/archive-store').createArchive(file);
+const wrap = fn => async (_e,...args) => {try { return {ok:true,data:await fn(...args)}; } catch(e) {return {ok:false,reason:e.reason,error:e.message};}};
+let saves=0, finalSave=0, handlersReady=0;
+ipcMain.handle('store:load',wrap(()=>archive.load()));
+ipcMain.handle('store:save',wrap(data=>{ saves++; return archive.save(data); }));
+ipcMain.on('win:close-handlers-ready',()=>{ handlersReady++; });
+const closeAcks=[];
+ipcMain.on('win:close-ready',(_e,saved)=>{ closeAcks.push(saved); });
+ipcMain.on('store:save:now',(_e,data)=>{finalSave++;try{archive.save(data);}catch(_){} });
+const task = {id:'only-task',status:'done',targetDir:root,file:'only-task.mp3',key:'BVtest2:7',bvid:'BVtest2',cid:7,title:'Latest track'};
+const taskPath = path.join(root,task.file);
+let diskState='present', revealed, added, opened;
+ipcMain.handle('local:stat',wrap(paths=>paths.map(path=>({path,state:diskState,exists:diskState==='present'}))));
+ipcMain.handle('download:reveal',wrap(ref=>{ revealed=ref; return true; }));
+ipcMain.handle('download:add',wrap(tracks=>{ added=tracks; return {added:tracks.length}; }));
+ipcMain.handle('shell:open',wrap(url=>{ opened=url; return true; }));
+ipcMain.handle('bili:videoInfo',wrap(bvid=>({owner:{},pages:bvid==='BVtest2' ? [{cid:7,page:1}] : [{cid:111,page:1},{cid:222,page:2}]})));
+const answers={ 'cache-collect:load':null, 'queue:load':null, 'queue:save':null, 'download:list':{tasks:[task],dir:root}, 'bili:hasCookie':false,'stats:load':{days:{},ups:{},tracks:{}} };
+for (const [key,value] of Object.entries(answers)) ipcMain.handle(key,wrap(()=>value));
+const search = new Map();
+ipcMain.handle('bili:search',wrap((q,page,opts) => ['alpha','beta'].includes(q)
+  ? new Promise(resolve=>search.set(`${q}:${page}:${opts.rank}`,resolve)) : {list:[]}));
+let played; ipcMain.handle('bili:audioUrl',wrap((_bv,cid)=>{played=cid;throw new Error('fixture end');}));
+const delay=n=>new Promise(r=>setTimeout(r,n));
+async function until(f){for(let i=0;i<100;i++){if(await f()) return;await delay(25);}throw Error('timed out: '+f);}
+app.whenReady().then(async()=>{
+  session.defaultSession.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']},(_,cb)=>cb({cancel:true}));
+  const win=new BrowserWindow({show:false,webPreferences:{preload:path.resolve(__dirname,'../src/preload.js'),offscreen:true,backgroundThrottling:false}});
+  const ev=js=>win.webContents.executeJavaScript(js);
+  const url=path.resolve(__dirname,'../src/ui/index.html');const corrupt='{"playlists":[{"name":"retain"}';fs.writeFileSync(file,corrupt);
+  await win.loadFile(url); await until(()=>ev('!!document.querySelector("dialog[open] [data-retry]")'));
+  await until(()=>handlersReady===1);
+  win.webContents.send('win:prepare-close');
+  await until(()=>closeAcks.length===1);
+  assert.deepEqual(closeAcks,[true]);
+  assert.equal(saves+finalSave,0);assert.equal(fs.readFileSync(file,'utf8'),corrupt);
+  const healthy={playlists:[{id:'p',name:'recovered',tracks:[]}],favorites:[],history:[],local:[],settings:{download:{dir:root,autoAddToLocal:false}}};
+  fs.writeFileSync(file,JSON.stringify(healthy)); await ev('document.querySelector("[data-retry]").click()');
+  await until(()=>ev('typeof DB !== "undefined" && DB.playlists[0]?.name === "recovered" && !!document.querySelector("[data-pl]")'));
+  await until(()=>handlersReady===2);
+  await ev(`void (DB.playlists[0].name = 'Saved on close')`);
+  win.webContents.send('win:prepare-close');
+  await until(()=>closeAcks.length===2);
+  assert.deepEqual(closeAcks,[true,true]);
+  assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).playlists[0].name,'Saved on close');
+
+  const click = selector => ev(`document.querySelector(${JSON.stringify(selector)}).click()`);
+  const submit=word=>ev(`(()=>{const input=document.getElementById('searchInput');input.value=${JSON.stringify(word)};input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));})()`);
+  await submit('alpha');await submit('beta');await until(()=>search.has('alpha:1:true') && search.has('beta:1:true'));
+  await ev('renderAll()');assert.match(await ev('content().innerText'),/正在/);
+  await click('#btnNextPage'); await until(()=>search.has('beta:2:true'));
+  await click('#btnNextPage'); await until(()=>search.has('beta:3:true'));
+  await click('#btnRankToggle'); await until(()=>search.has('beta:1:false'));
+  search.get('beta:1:false')({list:[{title:'Latest track',bvid:'BVtest2',duration:'2:00'}]});
+  await until(()=>ev('content().innerText.includes("Latest track")'));
+  for (const key of ['alpha:1:true','beta:1:true','beta:2:true','beta:3:true']) {
+    search.get(key)({list:[{title:'Outdated track',bvid:'BVtest1',duration:'1:00'}]});
+  }
+  await delay(30);
+  assert.ok(!await ev('content().innerText.includes("Outdated track")'));
+
+  assert.equal(await ev('searchResults[0].cid'),null);
+  await click('#content [data-act="download"]'); await until(()=>revealed);
+  assert.deepEqual(revealed,{id:task.id}); assert.equal(added,undefined);
+  await click('#btnDownloads'); await until(()=>ev('!!document.querySelector("[data-dlact=play]")'));
+  await click('[data-dlact="play"]'); await until(()=>ev(`queue.tracks[0]?.localPath === ${JSON.stringify(taskPath)}`));
+  diskState='missing';
+  await click('[data-dlact="play"]'); await until(()=>ev('!!document.querySelector("[data-dlact=redownload]")'));
+  await click('[data-dlact="redownload"]'); await until(()=>added);
+  assert.equal(added[0].cid,7);
+  await ev(`(()=>{ statsCache={days:{},ups:{},tracks:{'BVtest|222':{bvid:'BVtest',title:'Part 2',plays:1,sec:100}}};statsAt=Date.now();currentView='stats';renderStats();})()`);
+  await until(()=>ev('!!document.querySelector("[data-stat-track]")'));
+  await click('[data-stat-track]'); await until(()=>played===222);
+  await click('#btnOpenBili'); await until(()=>opened);
+  assert.equal(opened,'https://www.bilibili.com/video/BVtest/?p=2');
+  win.destroy();console.log('PASS close readiness and archive recovery, search controls, task-only downloads, and legacy part replay');app.exit(0);
+}).catch(e=>{console.error(e);app.exit(1);});

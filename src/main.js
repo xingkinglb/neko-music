@@ -39,12 +39,12 @@ const LEGACY_USER_DATA_DIR = app.getPath('userData');
 const STABLE_USER_DATA_DIR = path.join(app.getPath('appData'), 'neko-music');
 app.setPath('userData', STABLE_USER_DATA_DIR);
 
-// 仅在旧位置与新位置不同、且新位置还没有对应文件时复制旧数据；不覆盖、不删除。
+// Cookie 和背景保留旧版复制流程。主存档由 archive 负责读取旧位置。
 function migrateKnownUserFiles() {
   if (path.resolve(LEGACY_USER_DATA_DIR) === path.resolve(STABLE_USER_DATA_DIR)) return;
   try {
     fs.mkdirSync(STABLE_USER_DATA_DIR, { recursive: true });
-    for (const name of ['neko-data.json', 'cookie.txt']) {
+    for (const name of ['cookie.txt']) {
       const from = path.join(LEGACY_USER_DATA_DIR, name);
       const to = path.join(STABLE_USER_DATA_DIR, name);
       if (!fs.existsSync(to) && fs.existsSync(from)) fs.copyFileSync(from, to);
@@ -61,6 +61,9 @@ migrateKnownUserFiles();
 // app.getPath('userData') 是系统给我们分配的专用文件夹，
 // 现在固定为 %APPDATA%\\neko-music
 const DATA_FILE = path.join(app.getPath('userData'), 'neko-data.json');
+const legacyArchive = path.join(LEGACY_USER_DATA_DIR, 'neko-data.json');
+const archive = require('./archive-store').createArchive(DATA_FILE, fs,
+  path.resolve(legacyArchive) === path.resolve(DATA_FILE) ? null : legacyArchive);
 // 用户自己填的 B 站登录 Cookie（可选，填了搜索会更稳）
 const COOKIE_FILE = path.join(app.getPath('userData'), 'cookie.txt');
 
@@ -126,6 +129,7 @@ const { createDownloader } = require('./downloader');
 
 let mainWindow = null;
 let closeInProgress = false;
+let closeHandlersReady = false;
 let allowCloseOnce = false;
 let closeTimeout = null;
 
@@ -352,13 +356,28 @@ function registerBiliProtocol() {
 //    放进去等于每次进度更新都重写 6MB 的 JSON，硬盘和 CPU 都白烧。
 //    所以：**用户数据归界面，任务状态归主进程**，各存各的文件。
 
+const { inspectFile } = require('./file-state');
 let downloadSettings = Object.assign({}, DEFAULT_DOWNLOAD);
-let localWhitelist = new Set();   // 已 resolve 的绝对路径 —— local:// 的唯一放行依据
-let localKeys = new Set();        // `bvid:cid` —— "这首歌已经下过了"
+let localWhitelist = new Set();  // 主存档中登记的绝对路径
+let completedDownloadPaths = new Set();  // 已绑定且下完的文件，也允许播放器打开
+let localByKey = new Map();
+const playbackFiles = {
+  get size() { return localWhitelist.size + completedDownloadPaths.size; },
+  has(file) { return localWhitelist.has(file) || completedDownloadPaths.has(file); },
+};
+function boundDownloadPath(task) {
+  return task?.targetDir && task.file ? path.join(task.targetDir, task.file) : '';
+}
+function libraryHasDownload(key) {
+  return (localByKey.get(key) || []).some(entry => {
+    const {state} = inspectFile(entry.path);
+    return state === 'present' || (state === 'unknown' && !entry.missing);
+  });
+}
 
 /**
  * 界面每次 load / save 存档后调一次，把这份快照对齐。
- * 白名单只在这里被写 —— 别在别处往里面塞路径，那样等于给 local:// 开后门。
+ * 本地曲库的授权路径和下载索引以存档为准。
  */
 function refreshLibraryCache(data) {
   const d = data || {};
@@ -366,14 +385,19 @@ function refreshLibraryCache(data) {
     (d.settings && d.settings.download) ? d.settings.download : {});
 
   const paths = new Set();
-  const keys = new Set();
+  const byKey = new Map();
   for (const e of (Array.isArray(d.local) ? d.local : [])) {
-    if (!e) continue;
-    if (e.path) { try { paths.add(path.resolve(String(e.path))); } catch (_) {} }
-    if (e.key) keys.add(String(e.key));
+    if (!e || typeof e.path !== 'string' || !path.isAbsolute(e.path)) continue;
+    const file = path.resolve(e.path);
+    paths.add(file);
+    if (e.key) {
+      const key = String(e.key);
+      if (!byKey.has(key)) byKey.set(key, []);
+      byKey.get(key).push({path:file, missing:!!e.missing});
+    }
   }
   localWhitelist = paths;
-  localKeys = keys;
+  localByKey = byKey;
 
   // 设置里改了并发 / 跳过重复 / 存封面 → 立刻生效，不用重启
   downloaderCfg.concurrent = downloadSettings.concurrent;
@@ -402,13 +426,14 @@ function saveDownloadsSoon() {
   downloadsSaveTimer = setTimeout(() => { downloadsSaveTimer = null; saveDownloadsNow(); }, 1500);
   if (downloadsSaveTimer.unref) downloadsSaveTimer.unref();
 }
-function saveDownloadsNow() {
+function saveDownloadsNow(tasks = downloader.list(), required = false) {
   try {
     fs.mkdirSync(path.dirname(DOWNLOADS_FILE), { recursive: true });
     const tmp = DOWNLOADS_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(downloader.list(), null, 2), 'utf8');
+    fs.writeFileSync(tmp, JSON.stringify(tasks, null, 2), 'utf8');
     fs.renameSync(tmp, DOWNLOADS_FILE);   // 原子替换，写一半崩了也不会毁掉旧文件
   } catch (err) {
+    if (required) throw err;
     console.error('[下载] 保存 downloads.json 失败：', err.message);
   }
 }
@@ -462,13 +487,18 @@ const downloaderCfg = {
   concurrent: DEFAULT_DOWNLOAD.concurrent,
   saveCover: true,
   skipExisting: true,
-  isDownloaded: (key) => localKeys.has(key),
+  isDownloaded: libraryHasDownload,
+  onBind: tasks => saveDownloadsNow(tasks, true),
   onProgress: (list) => sendToUi('download:progress', list),
-  onChanged: (tasks) => { saveDownloadsSoon(); sendToUi('download:changed', tasks); },
+  onChanged: (tasks) => {
+    completedDownloadPaths = new Set(tasks.filter(task => task.status === 'done').map(boundDownloadPath).filter(Boolean));
+    saveDownloadsSoon();
+    sendToUi('download:changed', tasks);
+  },
   onFinish: (task, info) => {
     saveDownloadsSoon();
     // 把"可以进本地歌曲库的一条"一起送过去 —— 库是界面在管，主进程不直接改存档。
-    const dir = downloadSettings.dir;
+    const dir = task.targetDir;
     const entry = (info && info.file && dir) ? {
       path: path.join(dir, info.file),
       title: task.title || '',
@@ -544,6 +574,7 @@ function scanAudioFolder(root) {
 function requestMainWindowClose() {
   if (!mainWindow || mainWindow.isDestroyed() || closeInProgress) return;
   closeInProgress = true;
+  if (!closeHandlersReady) { finishMainWindowClose(true); return; }
   if (closeTimeout) clearTimeout(closeTimeout);
   closeTimeout = setTimeout(() => finishMainWindowClose(false), 8000);
   try {
@@ -613,6 +644,7 @@ function pointOnSomeDisplay(x, y) {
 
 function createWindow() {
   closeInProgress = false;
+  closeHandlersReady = false;
   allowCloseOnce = false;
 
   // ★ v2.1.0：上次退出时是不是 mini、完整模式下的窗口多大，都记在存档里。
@@ -676,6 +708,9 @@ function createWindow() {
 
   mainWindow = new BrowserWindow(winOpts);
 
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, sameDocument, mainFrame) => {
+    if (mainFrame && !sameDocument) closeHandlersReady = false;
+  });
   mainWindow.loadFile(path.join(__dirname, 'ui', 'index.html'));
 
   // ★ v2.2.0 安全加固：禁止开出"原生新窗口"。
@@ -733,6 +768,7 @@ function createWindow() {
     //    ★ 这里是 hide() 而不是 close()，所以 window-all-closed 不会触发、app.quit() 也不会被调用
     if (action === 'tray') { hideMainWindow(); return; }
     // ③ 每次询问 → 交给界面弹窗，等它回 win:close-choice
+    if (!closeHandlersReady) { requestMainWindowClose(); return; }
     try { mainWindow.webContents.send('win:ask-close'); }
     catch (_) { requestMainWindowClose(); }
   });
@@ -1053,8 +1089,7 @@ function refreshTrayMenu() {
 
 function readDataFile() {
   try {
-    if (!fs.existsSync(DATA_FILE)) return null;
-    return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    return archive.read();
   } catch (err) {
     console.error('读取存档失败，将使用空白数据：', err);
     return null;
@@ -1302,27 +1337,21 @@ function registerHandlers() {
   //  传 key 只清这一首（「重新获取」用）；不传清空全部
   handle('ai:clearCache', (key) => aiLyrics.clearCache(key));
 
-  handle('store:load', () => {
-    const saved = readDataFile();
-    const data = migrate(saved || DEFAULT_DATA, { bgDir: BG_DIR });
-    refreshLibraryCache(data);   // 刷新 local:// 的白名单 + 下载器设置
-    return data;
+  handle('store:openDir', async () => {
+    const message = await shell.openPath(path.dirname(DATA_FILE));
+    if (message) throw new Error(message);
   });
+  handle('store:load', () => archive.load(saved => {
+    const data = migrate(saved || DEFAULT_DATA, { bgDir: BG_DIR });
+    refreshLibraryCache(data);   // 刷新成功后才开放保存
+    return data;
+  }));
 
   // 存档写成"原子操作"：先写临时文件，写完了再改名顶替。
   // 这样万一写到一半断电/崩溃，原来的好文件还在，不会出现"存档变空"的惨剧。
   // ★ v2.12.5 抽成 saveStore：正常保存（handle）和退出兜底（store:save:now）共用一份。
   const saveStore = (data) => {
-    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('存档数据格式无效');
-    fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-    const tmp = DATA_FILE + '.tmp';
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-      fs.renameSync(tmp, DATA_FILE);
-    } catch (err) {
-      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
-      throw err;
-    }
+    archive.save(data);
     // ★ 存档是 local:// 白名单的来源 —— 存完必须立刻刷新，
     //   否则新导入的歌要等下一次 load 才能播（表现为"刚加进来点了没反应"）。
     refreshLibraryCache(data);
@@ -1385,7 +1414,12 @@ function registerHandlers() {
   ipcMain.on('win-close', () => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close();
   });
-  ipcMain.on('win:close-ready', (_event, ok) => finishMainWindowClose(!!ok));
+  ipcMain.on('win:close-handlers-ready', event => {
+    if (event.sender === mainWindow?.webContents) closeHandlersReady = true;
+  });
+  ipcMain.on('win:close-ready', (event, ok) => {
+    if (event.sender === mainWindow?.webContents) finishMainWindowClose(!!ok);
+  });
   ipcMain.on('win:fullscreen', (flag) => { if (mainWindow) mainWindow.setFullScreen(!!flag); });
 
   // ---- mini 模式（v2.1.0）----
@@ -1487,11 +1521,16 @@ function registerHandlers() {
   handle('download:pause',  (id) => downloader.pause(id));
   handle('download:resume', (id) => downloader.resume(id));
   handle('download:retry',  (id) => downloader.retry(id));
-  handle('download:cancel', (id) => { const r = downloader.cancel(id); saveDownloadsSoon(); return r; });
-  handle('download:remove', (ids, deleteFile) => {
-    for (const id of (Array.isArray(ids) ? ids : [ids])) downloader.remove(id, !!deleteFile);
-    saveDownloadsSoon();
-    return true;
+  handle('download:cancel', async (id) => Boolean(await downloader.cancel(id)));
+  handle('download:remove', async (ids, deleteFile) => {
+    const removed = [], failed = [];
+    for (const id of (Array.isArray(ids) ? ids : [ids])) {
+      try {
+        const result = await downloader.remove(id, !!deleteFile);
+        if (result) removed.push(result);
+      } catch (error) { failed.push({id, error:error.message}); }
+    }
+    return {removed, failed};
   });
   handle('download:clearFinished', () => {
     const r = downloader.clearFinished();
@@ -1534,14 +1573,16 @@ function registerHandlers() {
     return true;
   });
 
-  // 在资源管理器里定位到某个文件。★ 只取 basename，路径里的目录部分一律丢掉，
-  //   所以界面就算传 "../../windows/system32" 也只能落在下载目录里面。
-  handle('download:reveal', (file) => {
-    const dir = downloadSettings.dir;
-    if (!dir) throw new Error('还没设置下载目录');
-    const name = path.basename(String(file || ''));
-    if (!name) throw new Error('文件名不合法');
-    const full = path.join(dir, name);
+  // 定位必须使用已绑定的任务或确切登记在曲库中的路径。
+  handle('download:reveal', (ref) => {
+    let full;
+    if (ref && ref.id) {
+      const task = downloader.list().find(t => t.id === ref.id);
+      full = boundDownloadPath(task);
+    } else if (ref && ref.path && localWhitelist.has(path.resolve(ref.path))) {
+      full = path.resolve(ref.path);
+    }
+    if (!full) throw new Error('原文件位置未知，请从本地歌曲中查找');
     if (!fs.existsSync(full)) throw new Error('文件不在了');
     shell.showItemInFolder(full);
     return true;
@@ -1579,15 +1620,7 @@ function registerHandlers() {
   // 批量问"这些文件还在不在、多大" —— 界面拿它标失效、算总占用
   handle('local:stat', (paths) => {
     const arr = Array.isArray(paths) ? paths : [paths];
-    return arr.map((p) => {
-      const s = String(p || '');
-      try {
-        const st = fs.statSync(s);
-        return { path: s, exists: st.isFile(), size: st.size };
-      } catch (_) {
-        return { path: s, exists: false, size: 0 };
-      }
-    });
+    return arr.map(p => inspectFile(String(p || '')));
   });
 
   // ---- 桌面歌词（第二个窗口） ----
@@ -1830,7 +1863,7 @@ app.whenReady().then(() => {
 
   registerBiliProtocol();
   registerBgProtocol(BG_DIR);
-  registerLocalProtocol({ getWhitelist: () => localWhitelist, coversDir: COVERS_DIR });
+  registerLocalProtocol({ getWhitelist: () => playbackFiles, coversDir: COVERS_DIR });
   registerHandlers();
   createWindow();
 
