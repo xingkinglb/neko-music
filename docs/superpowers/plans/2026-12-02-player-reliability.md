@@ -1,6 +1,6 @@
 # Neko Music 播放器修复计划 · 2026-12-02
 
-**交付范围**　前六批覆盖 2.14.0 的六个已复现问题。第七、八批补充「我的主页」工具条与随机播放体验。后续版本另排凭据存储、大曲库启动、Electron 升级三项工作。本文依据同一工作区上一轮代码审查及其中的临时目录、模拟存档、请求乱序和 CI 负控结果。
+**交付范围**　前六批覆盖 2.14.0 的六个已复现问题。第七、八批补充「我的主页」工具条与随机播放体验。后续三项凭据存储、大曲库启动和 Electron 升级已继续实施，交付与未通过项见下面的续批记录。本文依据同一工作区上一轮代码审查及其中的临时目录、模拟存档、请求乱序和 CI 负控结果。
 
 **实施方式**　主进程负责文件和存档，渲染进程负责展示，沿用现有 preload IPC 和测试夹具。每批单独做一次“重现失败 → 最小修改 → 验收通过”。建议按表中顺序实施，方便定位回归和单独撤回。独立任务可并行，桌面回归逐项运行。业务测试用本地响应和临时目录。
 
@@ -19,13 +19,74 @@
 
 | 项目 | 实际结果 |
 | --- | --- |
-| 本地提交 | `2b2ad40` 修复 CI 自检退出码并加入计划。`90b1c8b` 整合其余七批实现、复审修正、回归测试和待发布更新日志。 |
+| 本地提交 | `2b2ad40` 修复 CI 自检退出码并加入计划。`90b1c8b` 整合其余七批实现、复审修正、回归测试和待发布更新日志。`77e5eb3` 补齐首批交付文档。 |
 | Node 22 | 按 CI 工作流运行的 16 个检查脚本均通过。 |
 | Windows Electron 回归 | 整套运行中 37 项通过。`test-round27` 首次遇到本地测试服务连接失败，隔离重跑通过。`test-round34` 会写入 Windows 启动项，本轮跳过。逐项结果保留在本地 `.verify/regression-summary.txt`。 |
 | Windows 安装包 | 已构建 NSIS 安装包 `dist/reliability/NekoMusic Setup 2.14.0.exe`，大小 81,943,965 字节，已核对内含修复后的代码。 |
 | 待真机验收 | 移动盘场景通过模拟文件状态覆盖。真实移动盘拔插、独立 Windows 账户的安装升级和回退演练尚未进行。 |
 
-以下复选项保留原计划的实施与验收清单，执行结果以上表为准。
+下方第 1–8 节的复选项保留原设计与验收清单，不代表当前仍未实施；当前状态以交付记录和「当前剩余事项」为准。第七批中的详情导入按钮已按用户后续要求移除，其旧验收项不再适用。
+
+## 续批交付记录 · 2026-12-03
+
+本轮沿用 `codex/player-reliability` 和基础提交 `77e5eb3`。串行执行，未使用 goal 或计划模式。此前复审代理因连接/并发限流未给出可靠意见，本轮没有将其视为复审通过。
+
+代码提交 `9832bad` 包含 Cookie 加密、启动优化、Electron 候选运行时、主页与队列交互调整及相关测试。README、CHANGELOG、技术说明与本记录由随后单独的文档提交补齐。提交前工作流中的 18 个 Node 检查全部通过，测试日志为本地产物，不随源码推送。
+
+| 项目 | 实际结果 |
+| --- | --- |
+| Cookie 加密 | `cookie-store.js` 在主进程使用系统加密，临时密文解密回读成功后替换文件并删除旧明文；加密或写入失败保留旧凭据。设置页只读取状态，保存后清空输入框，支持清除登录和重试。扫码的迟到响应不能撤销退出登录。 |
+| 大曲库启动 | 首屏先渲染存档，后台每批最多 128 个路径，主进程最多两次异步 stat；重复调用共享扫描。离线盘返回 unknown 并保留记录。完成后刷新本地/下载页及可见列表、播放条下载标记。 |
+| 新增失败用例 | 后台发现文件缺失时，收藏列表和播放条仍显示已下载；新增用例先得到 `[true,true]` 失败，修复后得到 `[false,false]` 通过。 |
+| Node 22.23.4 | 工作流中的 **18 个脚本全部通过**，包括自检退出码负控、Cookie 存储和异步文件状态。日志在 `.tmp/node-checks-final.txt`。 |
+| Electron 33 基线 | 11 个重点脚本通过。原 NSIS 安装包保留在 `dist/reliability/`，旧运行时保留在 `.tmp/electron33-runtime/`。 |
+| Electron 45.6.0 | 锁定精确版本；Node 安装最低要求为 22.12.0。增加 `postinstall: install-electron`，保留安装依赖后双击 VBS 的现有流程。electron-builder 25.1.8 构建通过。 |
+| Electron 回归 | 回归清单中除启动项写入测试外的 **40 个脚本全部退出 0**。其中 `test-reliability-ui`、`test-lyric-drag` 只有控制台报告，已核对成功输出；其余报告无 FAIL。修改后台下载标记后相关用例重新通过。 |
+| 打包内容冒烟 | 加载实际 `app.asar`，验证旧歌单、local 音频播放、206 Range、拖动到第 6 秒、桌面歌词打开/关闭及穿透切换、启动项读取、真实托盘退出回调和退出保存，全部通过。 |
+| 凭据升级/回退 | 同一临时 Windows 用户数据目录：33 加密并正常退出 → 33 重启读回 → 45 加载包读取并重新保存 → 33 再次读取，全部通过。最初夹具使用 `app.exit()` 导致 Local State 未落盘；改为 `app.quit()` 并增加升级前的重启对照后通过。没有读取用户真实凭据。 |
+| 启动项写入：未通过 | 改用唯一测试注册项和临时目录，避免覆盖用户原注册项。33.4.11 和 45.6.0 都出现写入后查不到的结果，均为 5 条失败；原因尚未确定，不能据此宣称升级验收完成。退出后已确认 Run 和 StartupApproved 中均无测试条目残留。 |
+| 候选安装包 | `dist/runtime45/NekoMusic Setup 2.14.0.exe`，加入下述主页及队列交互调整后重新构建，115,560,202 字节，SHA256 `65320DC982041CF3B56C681AC745E079A3D3279A512DAE2F9CCD6516A8742BB3`。尚未发布，也未在独立 Windows 账户安装。 |
+| 待真机验收 | 启动项写入及真实开机启动、真实移动盘拔插、独立 Windows 账户的安装升级和回退仍待完成。现有启动项读取、模拟离线及同账户测试密文回退不能代替这些验收。 |
+
+启动基准均为本机进程冷启动、模拟每次文件查询 300 ms 延迟，每场景五次，测到首屏内容出现；不等同于真实网络盘的完整扫描时间。各次原始值保留在 `.verify/tmp-library-startup-*.json`。
+
+| 场景 | 33 原实现中位数 | 33 后台扫描中位数 | 45 后台扫描中位数 |
+| --- | ---: | ---: | ---: |
+| 空库 | 501 ms | 512 ms | 519 ms |
+| 5,000 首 | 849 ms | 682 ms | 507 ms |
+| 5,000 首离线盘 | 849 ms | 670 ms | 549 ms |
+
+运行时版本依据于 2026-12-02 至 12-03 查询的官方支持表和包元数据：
+
+- [Electron 官方支持表](https://releases.electronjs.org/schedule)：43、44、45 为受支持稳定系列，46 尚未稳定；45 的预计结束支持日期为 2027-04-27。
+- [官方破坏性变更说明](https://www.electronjs.org/docs/latest/breaking-changes)：42 起按需下载运行时；45 移除沙箱 preload 的部分 Node 全局，当前 preload 未使用这些对象。同步 safeStorage 在 45 仍可用但已弃用，后续升级 46 前需要迁移凭据和 AI Key 的调用。
+- npm 官方注册表 `electron@45.6.0` 的 engines 为 `node >=22.12.0`，本地实际运行时为 45.6.0。
+
+上述 Electron 版本变更处于候选阶段；启动项写入未通过前，不将此记录标成全部验收完成。
+
+### 主页与队列交互调整 · 2026-12-03
+
+按用户截图移除「我的主页」收藏夹详情的「导入为本地歌单」按钮及其专用事件、状态和导入函数。保留本页搜索、排序、跨页选择与批量操作，收藏夹导入仍走「我的歌单」旁的原有入口。本节替代下方第七批涉及详情导入按钮的旧设计和验收项。
+
+播放队列打开时，先清空搜索并渲染完整列表，再复用 `flashQueueCurrent()` 按当前队列索引滚动、高亮；手动定位与来源不可恢复时的回退定位共用同一实现。
+
+新增 `test-queue-open`，覆盖 1,173 首队列、重复歌曲、恢复后首次打开、重新打开、搜索后重新打开、手动定位、首尾项、无当前项和空队列，并检查底层页面滚动位置保持不变。修改前首次打开无法看到索引 877 的歌曲，修改后通过。`test-my-folders` 的新断言先确认旧导入按钮仍存在而失败，移除后浏览、排序、跨页批量操作与请求乱序用例全部通过。用例已接入串行回归清单。
+
+相关回归 `test-round15`（原有收藏夹导入）和 `test-round31`（来源定位、合集及队列手动定位）退出码均为 0、报告全部通过。`check-verify-exit`（69 大类静态检查及失败退出码负控）、`check-docs`、`check-readme` 与 `git diff --check` 通过。候选 NSIS 安装包已重新构建，并逐字节核对包内全部 `src` 文件与工作区一致。之前的启动项写入未通过项继续保留，未据本次 UI 验证宣称运行时升级已全部验收。
+
+### 当前剩余事项 · 2026-12-03
+
+前八批功能修复、Cookie 加密、大曲库后台检查，以及主页和队列交互调整均已实施。提交前重新运行工作流中的 18 个 Node 检查，全部通过；完整 Electron 回归与本次增量验证分别见上面的交付记录，不能将它们写成所有真机验收已完成。
+
+| 待办 | 当前证据 | 完成条件 |
+| --- | --- | --- |
+| 排查开机启动写入及回读 | `test-round34` 在 33.4.11 和 45.6.0 下均有 5 条失败；目前尚不能区分测试隔离方式与产品实现的问题。 | 使用独立测试注册项定位原因，开、关、再次开及静默参数切换均能正确回读。 |
+| 验证真实开机启动 | 已验证启动参数与托盘行为，尚未完成 Windows 注销或重启后的实际启动验收。 | 普通启动和只留托盘两种模式在真实登录后符合设置。 |
+| 真实移动盘拔插 | 模拟 present / missing / unknown、重启与目录归属已覆盖，真实硬件拔插未验。 | 拔盘后记录保留，接回后恢复；续传、定位和删除仍针对原目录。 |
+| 独立 Windows 账户安装升级与回退 | 已构建候选 NSIS 包，同账户测试凭据 33 → 45 → 33 往返通过；独立账户安装流程尚未执行。 | 使用测试资料完成安装、升级、回退，核对歌单、下载文件与登录凭据。 |
+| 后续运行时升级准备 | 当前仍使用同步 safeStorage 调用。 | 升级 Electron 46 前迁移 Cookie 与 AI Key 的加解密调用，并验证旧密文兼容。 |
+
+正式合入 `main` 和发布安装包应在相关验收完成后进行；提交、推送开发分支仅用于保存本轮成果，不代表候选版本已发布。
 
 ## 1. 静态自检正确返回失败
 
@@ -123,7 +184,7 @@
 新增测试的文件名见前面各批。以下命令用于实现对应测试之后的 Windows 本地验收。纯 Node 步骤逐项断言退出码，任一失败即停止。
 
 ```powershell
-$nodeChecks = @('check-verify-exit','check-download-paths','test-round18','check-archive-store','check-offline-library','check-search-order','check-stats-parts','check-shuffle')
+$nodeChecks = @('check-verify-exit','check-download-paths','test-round18','check-archive-store','check-offline-library','check-search-order','check-stats-parts','check-shuffle','check-cookie-store','check-file-state-async')
 foreach ($check in $nodeChecks) {
     node ".verify/$check.js"
     if ($LASTEXITCODE -ne 0) { throw "$check 失败，退出码 $LASTEXITCODE" }
@@ -135,7 +196,7 @@ foreach ($check in $nodeChecks) {
 ```powershell
 Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue
 $runtime = (Resolve-Path 'node_modules/electron/dist/electron.exe').Path
-$desktopChecks = @('test-persist','test-round20','test-round32','test-reliability-ui','test-archive-close','test-my-folders','test-round6','test-round28')
+$desktopChecks = @('test-persist','test-round20','test-round32','test-reliability-ui','test-archive-close','test-my-folders','test-queue-open','test-round6','test-round28','test-cookie-login','test-library-startup')
 foreach ($check in $desktopChecks) {
     $spec = (Resolve-Path ".verify/$check.js").Path
     $proc = Start-Process -FilePath $runtime -ArgumentList ('"{0}"' -f $spec) -WindowStyle Hidden -Wait -PassThru
