@@ -65,7 +65,7 @@ process.on('unhandledRejection', die);
 let memStore = { playlists: [], favorites: [], history: [], settings: {}, lastTrack: null, local: [] };
 ipcMain.handle('store:load', () => ({ ok: true, data: memStore }));
 ipcMain.handle('store:save', (_e, d) => { memStore = d; return { ok: true, data: true }; });
-ipcMain.handle('cookie:get', () => ({ ok: true, data: 'SESSDATA=test' }));
+ipcMain.handle('cookie:info', () => ({ ok: true, data: {hasCookie:false, encrypted:true} }));
 ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: true }));
 ipcMain.handle('bili:subtitle', () => ({ ok: false, error: '测试环境不给字幕', reason: 'none' }));
 ipcMain.handle('bili:audioUrl', () => ({ ok: true, data: { url: 'bili://get?url=https%3A%2F%2Fexample.invalid%2Fa.m4s', quality: 30280, duration: 200, backup: [] } }));

@@ -420,9 +420,9 @@ console.log('\n[26] 本地记忆与分享隐私：');
 if (!/app\.setPath\('userData',\s*STABLE_USER_DATA_DIR\)/.test(mainjs) || !/path\.join\(app\.getPath\('appData'\),\s*'neko-music'\)/.test(mainjs)) {
   err('userData 没固定到 %APPDATA%\\neko-music —— 开发版与安装版可能读写不同目录');
 } else ok('本地数据目录固定在 %APPDATA%\\neko-music');
-if (!/function migrateKnownUserFiles\(\)/.test(mainjs) || !/if \(!fs\.existsSync\(to\) && fs\.existsSync\(from\)\) fs\.copyFileSync/.test(mainjs) || !/fs\.cpSync\(oldBg, newBg/.test(mainjs)) {
-  err('旧用户数据迁移缺失 —— 固定目录后可能读不到原有存档 / Cookie / 背景');
-} else ok('旧目录的 Cookie 和背景只复制缺失文件，主存档读取旧位置作为回退');
+if (!/function migrateKnownUserFiles\(\)/.test(mainjs) || !/fs\.cpSync\(oldBg, newBg/.test(mainjs)) {
+  err('旧背景迁移缺失 —— 固定目录后可能读不到原有背景');
+} else ok('旧背景只复制缺失目录；Cookie 加密迁移由 check-cookie-store 和 test-cookie-login 验收');
 /* ★ 存档读写的真凶：store:load / store:save 返回的是 {ok, data} 外壳。
    界面若直接调 window.neko.loadData() 而不走 api() 解包，DB 会变成外壳对象，
    DB.settings 是 undefined —— 每次启动都读不到存档、全变默认，"设置像从没保存过"。 */
@@ -3176,17 +3176,30 @@ console.log('\n[57] 两个新问题的修复（v2.8.0 修订二）：');
 {
   /* ============ 问题 A：失联文件体检 ============ */
 
-  // ③ 体检必须挂进启动流程（在 renderAll 之前，否则第一次画出来就是假绿勾）
+  // ③ 启动先画首屏，再后台体检。慢盘不能挡住窗口出现，体检完成后再刷新
+  //    本地/下载相关页面。这里检查调用关系，不再要求旧的同步扫描顺序。
   {
     const bootBlock = (appjs.match(/async function boot\(\)[\s\S]*?\n\}/) || [''])[0];
-    if (!/sweepMissingLocal\(true\)/.test(bootBlock))
-      err('★ boot() 里没有调 sweepMissingLocal(true) —— 启动时不会体检，第一屏就是假绿勾');
-    else ok('★ boot() 启动时做一次体检（force，不受 60 秒节流限制）');
-    const idxSweep = bootBlock.indexOf('sweepMissingLocal');
-    const idxRender = bootBlock.indexOf('renderAll()');
-    if (idxSweep > 0 && idxRender > 0 && idxSweep < idxRender)
-      ok('★ 体检排在 renderAll 之前（第一屏画出来就是干净的）');
-    else err('体检没有排在 renderAll 之前 —— 第一次画出来还是会带假绿勾');
+    const idxRender = bootBlock.search(/^\s*renderAll\(\);/m);
+    const idxRefresh = bootBlock.search(/^\s*refreshLocalStatus\(\);/m);
+    if (idxRender < 0)
+      err('★ boot() 没有先调用 renderAll() —— 首屏无法先显示已保存的数据');
+    else ok('★ boot() 先调用 renderAll() 绘制首屏');
+    if (idxRender >= 0 && idxRefresh > idxRender)
+      ok('★ 首屏绘制后调用 refreshLocalStatus()，文件体检在后台运行');
+    else
+      err('★ refreshLocalStatus() 没有排在 renderAll() 之后 —— 慢盘检查会阻塞首屏或未接入启动流程');
+    if (/^\s*(?:await\s+)?(?:sweepMissingLocal|checkLocalMissing|refreshLocalStatus)\(/m.test(bootBlock.slice(0, Math.max(0, idxRender))))
+      err('★ 首屏之前仍直接执行强制文件体检 —— 启动会等待慢盘');
+    else ok('★ 首屏前没有同步执行强制文件体检');
+    const refreshFn = (appjs.match(/function refreshLocalStatus\(\)[\s\S]*?\n\}/) || [''])[0];
+    if (/sweepMissingLocal\(true\)/.test(refreshFn))
+      ok('★ refreshLocalStatus() 会强制触发一次后台体检');
+    else
+      err('★ refreshLocalStatus() 没有触发强制文件体检');
+    if (!/syncDownloadBtn\(\)/.test(refreshFn) || !/rerenderKeepScroll\(\)/.test(refreshFn))
+      err('★ 后台体检完成后没有刷新下载按钮和相关页面');
+    else ok('★ 后台体检完成后刷新下载按钮和相关页面，并保持滚动位置');
   }
 
   // ④ 点击那一刻的兜底

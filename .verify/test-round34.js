@@ -7,13 +7,25 @@
      用户在主开关上关掉再点一次就"没反应"（因为注册项里的 args 已经变了，查不到）。
      假 app 永远测不出这种"参数不匹配"的行为。
 
-   ★ 它会**真的写 Windows 启动项**，所以末尾必须恢复原状（fail 也要恢复）。
-     恢复的是"开/关"这个状态；`--silent` 参数恢复不了（读不出来），
-     但下次用户在界面上切一次就会重写。 */
+   使用唯一的测试注册项名称和临时应用目录，退出时移除测试项。
+   不修改用户已有的启动项及其 --silent 参数。 */
 
 const { app } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
+const registrationName = 'NekoMusic-test-' + require('crypto').randomUUID();
+const testAppPath = fs.mkdtempSync(path.join(os.tmpdir(), 'neko-autolaunch-'));
+const testApp = {
+  isPackaged: false,
+  getAppPath: () => testAppPath,
+  getLoginItemSettings: options => app.getLoginItemSettings(options),
+  setLoginItemSettings: options => app.setLoginItemSettings({...options, name:registrationName}),
+};
+const cleanup = () => {
+  testApp.setLoginItemSettings({openAtLogin:false, path:process.execPath, args:[testAppPath]});
+};
+app.on('will-quit', cleanup);
 
 const ROOT = path.resolve(__dirname, '..');
 const OUT = path.join(__dirname, 'test-round34-report.txt');
@@ -27,7 +39,8 @@ const bad = (m) => { fail++; say('  FAIL ' + m); };
 const { createAutoLaunch } = require(path.join(ROOT, 'src', 'auto-launch.js'));
 
 app.whenReady().then(async () => {
-  const al = createAutoLaunch(app);
+  app.setAppUserModelId(registrationName);
+  const al = createAutoLaunch(testApp);
   const before = al.read();
 
   say('环境：packaged=' + app.isPackaged + '  execPath=' + process.execPath);
@@ -40,7 +53,7 @@ app.whenReady().then(async () => {
     const aOn = al.args(true), aOff = al.args(false);
     if (!aOn.includes('--silent')) bad('silent=true 时没带 --silent');
     else if (aOff.includes('--silent')) bad('silent=false 时还带着 --silent（开机还是静默）');
-    else if (!app.isPackaged && !aOn[0].endsWith(path.basename(app.getAppPath()))) {
+    else if (!testApp.isPackaged && aOn[0] !== testAppPath) {
       bad('开发期没把工程目录带上（会打开一个空白 Electron 窗口）');
     } else {
       ok(`silent=true → ${JSON.stringify(aOn)}`);
@@ -52,6 +65,7 @@ app.whenReady().then(async () => {
   say('\n[2] 开 → 关 → 再开（「关了再点没反应」就是在这儿）：');
   try {
     const r1 = al.write(true, true);
+    say('测试注册项：' + registrationName);
     if (!r1.openAtLogin) bad('打开后读回来还是"没开"（写失败或回读不对）');
     else ok('打开成功，回读 = 已注册');
 
@@ -110,6 +124,7 @@ app.whenReady().then(async () => {
   say(`\n开机自启实测：${fail === 0 ? '全部通过 ✅' : fail + ' 处失败 ❌'}（${pass} 通过 / ${fail} 失败）`);
   setTimeout(() => app.exit(fail === 0 ? 0 : 1), 300);
 }).catch((e) => {
+  cleanup();
   say('FAIL ' + (e && e.stack || e));
   setTimeout(() => app.exit(2), 300);
 });

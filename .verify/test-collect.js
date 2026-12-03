@@ -51,7 +51,7 @@ const singleInfo = (bvid, title) => ({
 ipcMain.handle('store:load', () => ({ ok: true, data: { playlists: [], favorites: [], history: [], settings: {}, lastTrack: null } }));
 ipcMain.handle('store:save', () => ({ ok: true, data: true }));
 ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: false }));
-ipcMain.handle('cookie:get', () => ({ ok: true, data: '' }));
+ipcMain.handle('cookie:info', () => ({ ok: true, data: {hasCookie:false, encrypted:true} }));
 ipcMain.handle('bili:subtitle', () => ({ ok: false, error: '测试环境不给字幕', reason: 'none' }));
 ipcMain.handle('bili:videoInfo', (_e, bvid) => {
   if (bvid === COLLECT_BVID) return { ok: true, data: collectInfo };

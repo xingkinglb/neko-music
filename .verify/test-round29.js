@@ -34,7 +34,7 @@ const QFILE = path.join(os.tmpdir(), 'neko-test-queue-' + process.pid + '.json')
 
 ipcMain.handle('store:load', () => ({ ok: true, data: { playlists: [], favorites: [], history: [], lastTrack: null, local: [], settings: {} } }));
 ipcMain.handle('store:save', () => ({ ok: true, data: true }));
-ipcMain.handle('cookie:get', () => ({ ok: true, data: '' }));
+ipcMain.handle('cookie:info', () => ({ ok: true, data: {hasCookie:false, encrypted:true} }));
 ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: false }));
 ipcMain.handle('bg:pick', () => ({ ok: true, data: null }));
 /* ★ 必须包 { ok, data } 信封 —— 界面 api() 解的就是这层壳，返回裸值会被当成失败 */

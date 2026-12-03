@@ -1078,10 +1078,12 @@
           <div class="field-hint">
             怎么拿：浏览器打开 bilibili.com 并登录 → 按 F12 → 「Application / 应用程序」
             → 左侧 Cookies → www.bilibili.com → 找到 <b>SESSDATA</b> 那一行复制它的值。<br>
-            <b>只存在你自己电脑里</b>，不会上传到任何地方。
+            <b>使用系统加密保存在本机</b>，仅用于向 B 站验证登录。保存后不会回显。
           </div>
         </div>
         <button class="primary-btn" id="btnSaveCookie">保存 Cookie</button>
+        <button class="ghost-btn" id="btnClearCookie">清除登录</button>
+        <button class="ghost-btn" id="btnRetryCookie">重试读取登录状态</button>
       </div>
 
       <!-- ========== 窗口（v2.2.0） ==========

@@ -47,7 +47,7 @@ const addData = (d) => savedPayloads.push(JSON.parse(JSON.stringify(d)));
 ipcMain.handle('store:load', () => ({ ok: true, data: { playlists: [], favorites: [], history: [], settings: {}, lastTrack: null } }));
 ipcMain.handle('store:save', (_e, data) => { addData(data); return { ok: true, data: true }; });
 ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: false }));
-ipcMain.handle('cookie:get', () => ({ ok: true, data: '' }));
+ipcMain.handle('cookie:info', () => ({ ok: true, data: {hasCookie:false, encrypted:true} }));
 ipcMain.handle('bili:subtitle', () => ({ ok: false, error: '测试环境不给字幕', reason: 'none' }));
 /* ★ v2.8.0 修订二：audioUrl 必须回一条**真的 bili:// 地址**（带 deadline），
    否则 audio.src 设成空串 → 浏览器把它解析成页面自身的 file:// URL，

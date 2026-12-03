@@ -574,7 +574,7 @@ function stubIpc() {
     data: { playlists: [], favorites: [], history: [], lastTrack: null, local: [], settings: {} },
   }));
   ipcMain.handle('store:save', () => ({ ok: true, data: true }));
-  ipcMain.handle('cookie:get', () => ({ ok: true, data: 'SESSDATA=test' }));
+  ipcMain.handle('cookie:info', () => ({ ok: true, data: {hasCookie:false, encrypted:true} }));
   ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: true }));
   ipcMain.handle('bili:audioUrl', () => ({ ok: true, data: { url: 'bili://get?url=x', duration: 240, backup: [] } }));
   ipcMain.handle('bili:search', () => ({ ok: true, data: { list: [] } }));

@@ -1,8 +1,6 @@
 const assert = require('node:assert/strict');
 const { run, handle, wrap, until } = require('./offline-player');
-const { app, ipcMain } = require('electron');
-const path = require('node:path');
-const { createArchive } = require('../src/archive-store');
+const { ipcMain } = require('electron');
 const { FULL_MIN_W } = require('../src/win-mini');
 const folders = [{ id:'A', title:'Album', count:61 }, { id:'B', title:'Box', count:0 }];
 const tracks = Array.from({length:61}, (_, i) => ({bvid:'BV'+i, title:'Song '+(61-i), duration:120}));
@@ -20,7 +18,7 @@ require('node:https').request = (opts, respond) => {
   return req;
 };
 const calls = [], plays = [];
-let failSecond = false, hold = false, release;
+let hold = false, release;
 handle('queue:load', () => null);
 handle('bili:myInfo', () => ({mid:1,name:'Fixture'}));
 handle('bili:favFolders', () => folders);
@@ -28,7 +26,6 @@ handle('bili:audioUrl', bvid => { plays.push(bvid); return {url:'bili://fixture'
 ipcMain.handle('bili:favMedias', async (_, id, page) => {
   calls.push([id,page]);
   if (id === 'A' && hold) { hold = false; await new Promise(r => { release = r; }); }
-  if (page === 2 && failSecond) { failSecond = false; return {ok:false,error:'page two failed'}; }
   return wrap(await bili.getFavMedias(id,page));
 });
 run('test-my-folders', async ({ev, click, wait, win}) => {
@@ -49,6 +46,7 @@ run('test-my-folders', async ({ev, click, wait, win}) => {
     await input('#myFolderOrder', order, 'change'); assert.equal(await ev(`document.querySelector('[data-myfav]').dataset.myfav`),first);
   }
   const from=calls.length; await folder('A'); await wait(`document.querySelectorAll('#listBody .t').length===30`);
+  assert.equal(await ev(`!!document.querySelector('#btnImportMyFolder')`), false, 'my folder has no import button');
   await sort(); assert.equal((await rows())[0],'Song 32'); await click('#listBody .track'); await until(()=>plays.at(-1)==='BV29','ascending row playback');
   await sort(); assert.equal((await rows())[0],'Song 61'); await click('#listBody .track'); await until(()=>plays.at(-1)==='BV0','descending row playback');
   await click('#btnListSearch'); await input('#listSearchInput','absent'); assert.deepEqual(await rows(),[]);
@@ -67,38 +65,8 @@ run('test-my-folders', async ({ev, click, wait, win}) => {
   assert.deepEqual(await ev('DB.playlists[0].tracks.map(t=>t.bvid).sort()'),['BV0','BV30']);
   await click('#btnSelDownload'); await wait(`currentView==='downloads'`);
   assert.deepEqual(require('./stub-download-ipc').calls.add.at(-1).map(t=>t.bvid).sort(),['BV0','BV30']);
-  await home(); await folder('A'); await wait(`!!document.querySelector('#listBody .track')`);
-  failSecond=true; await click('#btnImportMyFolder'); await wait(`content().textContent.includes('page two failed')`);
+  await home();
   assert.equal(await ev('DB.playlists.length'),1);
-  const archive = createArchive(path.join(app.getPath('userData'), 'test-library.json'));
-  archive.load();
-  let rejectImport, rejected = false, leakedDuringCommit = false;
-  ipcMain.removeHandler('store:save');
-  ipcMain.handle('store:save', async (_, snapshot) => {
-    if (snapshot.playlists.length === 2 && !rejectImport) {
-      await new Promise(resolve => { rejectImport = resolve; });
-      rejected = true;
-      return {ok:false,error:'test commit failed'};
-    }
-    if (!rejected && snapshot.playlists.length === 2) leakedDuringCommit = true;
-    archive.save(snapshot);
-    return wrap(true);
-  });
-  await click('#btnImportMyFolder'); await until(() => rejectImport, 'pending archive commit');
-  const visibleDuringCommit = await ev('DB.playlists.length');
-  await ev('void (DB.settings.searchRank = false, window.concurrentSave = persist())');
-  rejectImport(); await until(() => rejected, 'rejected archive commit');
-  await wait(`content().textContent.includes('本地歌单保存失败')`);
-  assert.equal(await ev('window.concurrentSave'), true);
-  const persisted = archive.load();
-  assert.equal(visibleDuringCommit, 1, 'pending import stays out of DB');
-  assert.equal(leakedDuringCommit, false, 'pending import stays out of unrelated writes');
-  assert.equal(persisted.playlists.length, 1, 'unrelated save excludes failed import');
-  assert.equal(persisted.settings.searchRank, false, 'unrelated change saved');
-  await click('#btnImportMyFolder'); await wait(`currentView.startsWith('playlist:')`);
-  assert.equal(await ev('DB.playlists.length'),2); assert.deepEqual(await ev('DB.playlists[1].tracks.map(t=>t.bvid)'),tracks.map(t=>t.bvid));
-  await click('#btnRenamePl'); await input('#promptInput','Renamed'); await click('#promptOk'); await wait(`DB.playlists[1].name==='Renamed'`);
-  await click('#btnDelPl'); await click('#promptOk'); await wait('DB.playlists.length===1'); await home();
   assert.equal(await ev(`document.querySelector('[data-myfav="A"]').dataset.name`),'Album');
   await folder('A'); await wait(`!!document.querySelector('#listBody .track')`); await click('#btnListSearch'); await input('#listSearchInput','Song 61'); await click('#btnSelectFolder'); await click('#btnSelPickAll');
   await click('#btnMyBack'); await folder('B'); await wait(`content().textContent.includes('空的')`);

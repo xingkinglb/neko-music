@@ -28,7 +28,7 @@ app.disableHardwareAcceleration();
 
 ipcMain.handle('store:load', () => ({ ok: true, data: { playlists: [], favorites: [], history: [], lastTrack: null, local: [], settings: {} } }));
 ipcMain.handle('store:save', () => ({ ok: true, data: true }));
-ipcMain.handle('cookie:get', () => ({ ok: true, data: '' }));
+ipcMain.handle('cookie:info', () => ({ ok: true, data: {hasCookie:false, encrypted:true} }));
 ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: false }));
 ipcMain.handle('bg:pick', () => ({ ok: true, data: null }));
 ipcMain.handle('queue:load', () => ({ ok: true, data: null }));

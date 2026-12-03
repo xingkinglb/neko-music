@@ -11,7 +11,7 @@
 
 const {
   app, BrowserWindow, ipcMain, protocol, net, dialog, nativeTheme, shell, screen,
-  Menu, Tray, nativeImage,
+  Menu, Tray, nativeImage, safeStorage,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
@@ -39,16 +39,11 @@ const LEGACY_USER_DATA_DIR = app.getPath('userData');
 const STABLE_USER_DATA_DIR = path.join(app.getPath('appData'), 'neko-music');
 app.setPath('userData', STABLE_USER_DATA_DIR);
 
-// Cookie 和背景保留旧版复制流程。主存档由 archive 负责读取旧位置。
+// 背景保留旧版复制流程。存档和登录凭据由各自的存储模块迁移。
 function migrateKnownUserFiles() {
   if (path.resolve(LEGACY_USER_DATA_DIR) === path.resolve(STABLE_USER_DATA_DIR)) return;
   try {
     fs.mkdirSync(STABLE_USER_DATA_DIR, { recursive: true });
-    for (const name of ['cookie.txt']) {
-      const from = path.join(LEGACY_USER_DATA_DIR, name);
-      const to = path.join(STABLE_USER_DATA_DIR, name);
-      if (!fs.existsSync(to) && fs.existsSync(from)) fs.copyFileSync(from, to);
-    }
     const oldBg = path.join(LEGACY_USER_DATA_DIR, 'backgrounds');
     const newBg = path.join(STABLE_USER_DATA_DIR, 'backgrounds');
     if (!fs.existsSync(newBg) && fs.existsSync(oldBg)) fs.cpSync(oldBg, newBg, { recursive: true, errorOnExist: true });
@@ -64,8 +59,24 @@ const DATA_FILE = path.join(app.getPath('userData'), 'neko-data.json');
 const legacyArchive = path.join(LEGACY_USER_DATA_DIR, 'neko-data.json');
 const archive = require('./archive-store').createArchive(DATA_FILE, fs,
   path.resolve(legacyArchive) === path.resolve(DATA_FILE) ? null : legacyArchive);
-// 用户自己填的 B 站登录 Cookie（可选，填了搜索会更稳）
-const COOKIE_FILE = path.join(app.getPath('userData'), 'cookie.txt');
+// 登录凭据只在主进程解密；旧明文在密文回读核对成功后清理。
+const cookieStore = require('./cookie-store').createCookieStore(
+  path.join(STABLE_USER_DATA_DIR, 'cookie.bin'), safeStorage,
+  [path.join(STABLE_USER_DATA_DIR, 'cookie.txt'), path.join(LEGACY_USER_DATA_DIR, 'cookie.txt')]);
+let cookieRevision = 0;
+function loadCookieInfo() {
+  try {
+    bili.setUserCookie(cookieStore.load());
+    return { hasCookie: bili.hasLoginCookie(), encrypted: true };
+  } catch (error) {
+    return { hasCookie: bili.hasLoginCookie(), encrypted: false, reason: error.reason, error: error.message };
+  }
+}
+function saveCookie(text) {
+  bili.setUserCookie(cookieStore.save(text));
+  cookieRevision++;
+  return { hasCookie: bili.hasLoginCookie(), encrypted: true };
+}
 
 // ---- 播放队列（v2.12.4）----
 // ★ 为什么不并进 neko-data.json：那份已经 7.49 MB（光 collectParts 就 4.18 MB），
@@ -1219,19 +1230,9 @@ function registerHandlers() {
     throw new Error('这个入口只在 Windows 下有效');
   });
 
-  // 读取 / 保存用户填的 B 站 Cookie
-  handle('cookie:get', () => {
-    try {
-      return fs.existsSync(COOKIE_FILE) ? fs.readFileSync(COOKIE_FILE, 'utf8') : '';
-    } catch (e) {
-      return '';
-    }
-  });
-  handle('cookie:set', (text) => {
-    fs.writeFileSync(COOKIE_FILE, String(text || ''), 'utf8');
-    bili.setUserCookie(text);   // 立刻生效，不用重启软件
-    return true;
-  });
+  // 设置页只获取状态。打开设置时也可重试暂时失败的加密迁移。
+  handle('cookie:info', loadCookieInfo);
+  handle('cookie:set', saveCookie);
 
   // ---------- 播放队列记忆（v2.12.4） ----------
   //  具体读写逻辑在 src/queue-store.js（抽出去是为了能脱离 Electron 单测）。
@@ -1295,10 +1296,17 @@ function registerHandlers() {
   // ---------- B 站扫码登录（v2.12.4） ----------
   //  ★ qrcode_key 只走这两个通道：不写存档、不进日志。它是 3 分钟内能换一次登录的凭证，
   //    比 cookie 本身还敏感（cookie 至少还得配上你的账号）。
-  //  ★ 扫码命成功后**不在这里落盘**：渲染层拿到 cookie 后走已有的 cookie:set，
-  //    复用那套"写文件 + 立刻 setUserCookie 生效"的逻辑。否则扫完还得重启才有字幕。
+  // 扫码成功后在主进程加密保存，界面只接收登录状态。
   handle('bili:qrGenerate', () => qrLogin.qrGenerate());
-  handle('bili:qrPoll', (key) => qrLogin.qrPoll(key));
+  ipcMain.on('bili:qrCancel', () => { cookieRevision++; });
+  handle('bili:qrPoll', async (key) => {
+    const revision = cookieRevision;
+    const result = await qrLogin.qrPoll(key);
+    if (revision !== cookieRevision) return { state: 'expired' };
+    if (result.state !== 'ok') return result;
+    saveCookie(result.cookie);
+    return { state: 'ok' };
+  });
 
   // ---------- AI 歌词（v2.12.0） ----------
   //  ★ 这一组**都不接受渲染层传来的 Key**：主进程自己从 ai-key.bin 读。
@@ -1620,7 +1628,7 @@ function registerHandlers() {
   // 批量问"这些文件还在不在、多大" —— 界面拿它标失效、算总占用
   handle('local:stat', (paths) => {
     const arr = Array.isArray(paths) ? paths : [paths];
-    return arr.map(p => inspectFile(String(p || '')));
+    return require('./file-state').inspectFiles(arr);
   });
 
   // ---- 桌面歌词（第二个窗口） ----
@@ -1840,14 +1848,8 @@ app.whenReady().then(() => {
   //   （详见 createWindow 的 ready-to-show —— 那里决定弹不弹窗）。
   bootSilent = parseStartupArgv(process.argv).silent;
 
-  // 如果用户之前填过 Cookie，启动时就装上
-  try {
-    if (fs.existsSync(COOKIE_FILE)) {
-      bili.setUserCookie(fs.readFileSync(COOKIE_FILE, 'utf8'));
-    }
-  } catch (e) {
-    /* 没填过就跳过 */
-  }
+  // safeStorage 在 ready 后使用。失败时保留原件，设置页提供重试。
+  loadCookieInfo();
 
   // 先把本地歌曲库的白名单和下载设置装好 —— local:// 协议从**第一次请求**起就要能判断，
   // 不能等界面来调 store:load（那时候可能已经有人在播本地歌了，会被误判成 403）。

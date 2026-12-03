@@ -4,7 +4,7 @@ const {renderer} = require('./renderer-fixture');
  const song={path:'R:/album/song.mp3',folderRoot:'R:/album',src:'folder'};
  let state='missing';
  const ctx=renderer(['sweepMissingLocal','checkLocalMissing','cleanLocalMissing','joinPath','rebuildDlKeys','revealOrRedownload','dropLocalEntryOf','dlRemoveOne','probeLocalPaths','applyLocalFileStates','removeDownloadRecords'],{
-   DB:{local:[song]}, localSweepBusy:false,localSweepAt:0,dlTasks:[],taskAvailability:new Map(),
+   DB:{local:[song]}, localSweepBusy:false,localSweepAt:0,localCheckPromise:null,dlTasks:[],taskAvailability:new Map(),
    api: async (_,paths) => paths.map(path=>({path,state,exists:state==='present',size:3})),
    persistLater(){}, renderAll(){},toast(){},dlKeys:new Set(),persist:async()=>true });
  await ctx.sweepMissingLocal(true); assert.equal(ctx.DB.local[0],song); assert.equal(song.missing,true);

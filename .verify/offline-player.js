@@ -17,7 +17,7 @@ function run(name, test) {
   app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'neko-ui-')));
   require('./stub-download-ipc')({ dir: os.tmpdir() });
   handle('store:load', () => ({ playlists: [{ id: 'local', name: 'Local', tracks: [] }], settings: { download: { dir: os.tmpdir() } } }));
-  for (const ch of ['store:save', 'queue:save', 'cache-collect:load','cookie:get','bili:hasCookie']) handle(ch, () => null);
+  for (const ch of ['store:save', 'queue:save', 'cache-collect:load','cookie:info','bili:hasCookie']) handle(ch, () => null);
   handle('bili:search', () => ({ list: [], total: 0 }));
   handle('bili:videoInfo', bvid => ({ owner: { name: 'UP' }, pages: [{ bvid, cid: 7 }] }));
   const finish = err => {

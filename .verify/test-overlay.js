@@ -30,7 +30,7 @@ for (const channel of ['queue:load', 'cache-collect:load', 'store:save']) ipcMai
 ipcMain.handle('bili:search', () => ({ ok: true, data: { list: [], total: 0 } }));
 require('./stub-download-ipc')();
 ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: false }));
-ipcMain.handle('cookie:get', () => ({ ok: true, data: '' }));
+ipcMain.handle('cookie:info', () => ({ ok: true, data: {hasCookie:false, encrypted:true} }));
 ipcMain.handle('bili:subtitle', () => ({ ok: false, error: '测试环境不给字幕', reason: 'none' }));
 
 let fail = 0;

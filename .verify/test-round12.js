@@ -117,7 +117,7 @@ let videoInfoCalls = 0;
 ipcMain.handle('store:load', () => ({ ok: true, data: lastSaved }));
 ipcMain.handle('store:save', (_e, data) => { lastSaved = JSON.parse(JSON.stringify(data)); return { ok: true, data: true }; });
 ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: false }));
-ipcMain.handle('cookie:get', () => ({ ok: true, data: '' }));
+ipcMain.handle('cookie:info', () => ({ ok: true, data: {hasCookie:false, encrypted:true} }));
 ipcMain.handle('bili:subtitle', () => ({ ok: false, error: '测试环境不给字幕', reason: 'none' }));
 ipcMain.handle('bili:audioUrl', () => ({ ok: true, data: { url: 'https://example.invalid/a.m4s', quality: 30280, duration: 200, backup: [] } }));
 ipcMain.handle('bili:search', () => ({ ok: true, data: { list: [] } }));

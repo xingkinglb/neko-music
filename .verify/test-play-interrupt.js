@@ -42,7 +42,7 @@ let audioUrlDelay = 0;   // 让"取音频地址"慢一点，制造两次播放�
 ipcMain.handle('store:load', () => ({ ok: true, data: { playlists: [], favorites: [], history: [], settings: {}, lastTrack: null } }));
 ipcMain.handle('store:save', () => ({ ok: true, data: true }));
 ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: false }));
-ipcMain.handle('cookie:get', () => ({ ok: true, data: '' }));
+ipcMain.handle('cookie:info', () => ({ ok: true, data: {hasCookie:false, encrypted:true} }));
 ipcMain.handle('bili:subtitle', () => ({ ok: false, error: '测试环境不给字幕', reason: 'none' }));
 ipcMain.handle('bili:audioUrl', async (_e, bvid) => {
   if (bvid === 'BVBAD') return { ok: false, error: '取音频地址失败（测试桩）' };   // 真失败：要提示、要跳下一首

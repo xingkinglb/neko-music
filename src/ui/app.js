@@ -2645,6 +2645,7 @@ function openQueue() {
   $('queueMask').classList.add('show');
   $('queueSearch').value = '';
   renderQueueList('');
+  return flashQueueCurrent();
 }
 
 function closeQueue() {
@@ -2774,8 +2775,7 @@ function locateCurrentTrack() {
 
   // ① 来源不明 / 那次的数据已经没了 → 退回打开队列抽屉并定位
   if (!src || !locateCanRestore(src)) {
-    openQueue();
-    const okInQueue = flashQueueCurrent();
+    const okInQueue = openQueue();
     if (!okInQueue) toast('找不到这首歌在队列里的位置');
     else if (!src) toast('这首歌不是从某个列表里点的，已打开播放队列');
     else toast('原来那个列表已经不在了，已打开播放队列');
@@ -2789,7 +2789,6 @@ function locateCurrentTrack() {
   }
   if (!scrollToCurrentRow(cur)) {
     openQueue();
-    flashQueueCurrent();
     toast('这个列表里已经找不到这一首了，已打开播放队列');
   }
 }
@@ -4579,7 +4578,7 @@ let myFolderRequest = 0;
 async function openMyFolder(mediaId, name, page = 1) {
   if (currentView !== 'myfolder' || myFolderState?.id !== mediaId) {
     const count = myPageState?.folders?.find(f => String(f.id) === String(mediaId))?.count || 0;
-    myFolderState = { id: mediaId, name, count, total: count, importing: false, importError: '' };
+    myFolderState = { id: mediaId, name, count, total: count };
     listSearchView = 'myfolder';
     listSearch = ''; listSearchOpen = false;
     sortState = null; selPick = null;
@@ -4605,28 +4604,6 @@ async function openMyFolder(mediaId, name, page = 1) {
   if (currentView === 'myfolder') renderMyFolder();
 }
 
-async function importMyFolder(st) {
-  if (st.importing) return;
-  st.importing = true;
-  st.importError = '';
-  renderMyFolder();
-  const active = () => currentView === 'myfolder' && myFolderState === st;
-  try {
-    const selected = new Map();
-    await impFetchAll('fav', st.id, st.total, st.id, selected);
-    if (!active()) return;
-    const pl = { id: uid(), name: st.name, tracks: Array.from(selected.values(), item => item.track) };
-    if (!await persist(pl)) throw new Error('本地歌单保存失败');
-    if (active()) currentView = 'playlist:' + pl.id;
-    renderAll();
-  } catch (err) {
-    st.importError = err.message || String(err);
-  } finally {
-    st.importing = false;
-    if (active()) renderMyFolder();
-  }
-}
-
 function renderMyFolder() {
   const st = myFolderState;
   const lastKnownPage = Math.ceil(st.total / (st.pageSize || 30));
@@ -4641,10 +4618,8 @@ function renderMyFolder() {
       <div class="folder-tools">
         ${listSearchHTML()}${sortBtnHTML()}
         <button class="ghost-btn" id="btnSelectFolder">${selPick ? '退出批量选择' : '批量选择'}</button>
-        <button class="ghost-btn" id="btnImportMyFolder" ${st.importing || !st.total ? 'disabled' : ''}>${st.importing ? '正在导入…' : st.importError ? '重试导入本地歌单' : '导入为本地歌单'}</button>
       </div>
     </div>
-    ${st.importError ? `<div class="err" role="alert">导入失败：${esc(st.importError)}</div>` : ''}
     ${selPick ? selBarHTML() : ''}
     ${st.loading ? '<div class="loading-block">正在读取…</div>' : st.error
       ? `<div class="err">读取失败：${esc(st.error.message)} <button class="ghost-btn" id="btnRetryFolder">重试本页</button></div>`
@@ -5408,7 +5383,7 @@ function syncDownloadBtn() {
   const task = taskForTrack(t);
   // ★ v2.8.0 修订：「已下载」的按钮现在点下去会先确认文件还在 —— 所以提示语
   //   不能只写"打开所在文件夹"（万一文件被外部删了，那一下会变成重新下载）。
-  if (task && task.status === 'done') {
+  if (isDownloaded(t)) {
     btn.className = 'ico-btn done';
     btn.innerHTML = ic('i-check');
     btn.title = '已下载 · 点一下打开所在文件夹（文件不在了会重新下载）';
@@ -6399,10 +6374,35 @@ function applyLocalFileStates(states) {
   return taskChanged || libraryChanged;
 }
 
+let localCheckPromise = null;
 async function checkLocalMissing() {
-  const paths = new Set((DB.local || []).filter(e => e?.path).map(e => e.path));
-  for (const t of dlTasks) if (t.status === 'done' && t.file && t.targetDir) paths.add(joinPath(t.targetDir, t.file));
-  applyLocalFileStates(await probeLocalPaths(paths));
+  if (localCheckPromise) return localCheckPromise;
+  localCheckPromise = (async () => {
+    const paths = new Set((DB.local || []).filter(e => e?.path).map(e => e.path));
+    for (const t of dlTasks) if (t.status === 'done' && t.file && t.targetDir) paths.add(joinPath(t.targetDir, t.file));
+    const list = [...paths];
+    let changed = false;
+    for (let i = 0; i < list.length; i += 128) {
+      changed = applyLocalFileStates(await probeLocalPaths(list.slice(i, i + 128))) || changed;
+    }
+    return changed;
+  })();
+  try { return await localCheckPromise; }
+  finally { localCheckPromise = null; }
+}
+
+function refreshLocalStatus() {
+  return sweepMissingLocal(true).then(() => {
+    syncDownloadBtn();
+    if (currentView === 'local' || currentView === 'downloads') rerenderKeepScroll();
+    else {
+      const tracks = currentTracks();
+      for (const button of content().querySelectorAll('[data-act="download"]')) {
+        const index = Number(button.dataset.i);
+        if (tracks[index]) button.outerHTML = dlBtnHTML(tracks[index], index);
+      }
+    }
+  });
 }
 
 function localStats() {
@@ -7337,11 +7337,6 @@ function syncSettingsUI() {
   const chk = $('chkAutoLyric');
   if (chk) chk.checked = !!s.autoLyric;
 
-  // Cookie 只在还没填过的时候拉一次，避免覆盖用户正在编辑的内容
-  if (!$('cookieInput').value) {
-    api('cookieGet').then((t) => { $('cookieInput').value = t || ''; }).catch(() => {});
-  }
-
   // v2.12.4：扫码登录那行「当前登录状态」。
   // 不 await —— 它要发一次网络请求（认人），不该卡住整个设置面板的打开。
   syncQrLoginState();
@@ -7503,9 +7498,12 @@ async function applyAutoLaunch() {
 let qrTimer = null;   // 轮询定时器
 let qrKey = null;     // 当前这张码的 key
 let qrDeadline = 0;   // 到点自己先停（B 站那边 180 秒失效，这里留 5 秒余量）
+let qrRequest = 0;
 
 /** 停掉轮询。关弹窗 / 扫码成功 / 过期，三处都要调 —— 漏一处就会在后台一直打请求 */
 function stopQrPolling() {
+  qrRequest++;
+  window.neko.qrCancel?.();
   if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
   qrKey = null;
 }
@@ -7539,18 +7537,21 @@ function coverQr(text) {
 /** 生成新码 + 开始轮询。「扫码登录」和「重新生成」都走这里 */
 async function openQrLogin() {
   stopQrPolling();   // ★ 先停旧的：否则连点两次会有两个定时器抢同一个 qrKey
+  const request = qrRequest;
   $('qrMask').classList.add('show');
   $('qrOverlay').classList.remove('show');
   setQrState('正在生成二维码…');
 
   try {
     const r = await api('qrGenerate');
+    if (request !== qrRequest) return;
     qrKey = r.key;
     paintQr(r);
     setQrState('用手机 B 站「扫一扫」');
     qrDeadline = Date.now() + 175 * 1000;
     startQrPolling();
   } catch (err) {
+    if (request !== qrRequest) return;
     setQrState('生成失败：' + err.message, 'err');
     coverQr('二维码没能生成\n' + (err.message || ''));
   }
@@ -7559,6 +7560,7 @@ async function openQrLogin() {
 /** 每 2 秒问一次。正常一屏码 5~30 秒能扫完 */
 function startQrPolling() {
   qrTimer = setInterval(async () => {
+    const request = qrRequest;
     if (!qrKey) { stopQrPolling(); return; }
     if (Date.now() > qrDeadline) {
       stopQrPolling();
@@ -7571,11 +7573,13 @@ function startQrPolling() {
     try {
       r = await api('qrPoll', qrKey);
     } catch (err) {
+      if (request !== qrRequest) return;
       // 网络抖一下不该当场判死：只提示，下一轮接着问（会不会无限重试由 qrDeadline 兜）
       setQrState('网络不太好，重试中…', 'err');
       return;
     }
 
+    if (request !== qrRequest) return;
     if (r.state === 'waiting') return;
     if (r.state === 'scanned') {
       setQrState('已扫描，请在手机上点「确认登录」', 'scanned');
@@ -7590,10 +7594,8 @@ function startQrPolling() {
     if (r.state === 'ok') {
       stopQrPolling();
       try {
-        // 复用「保存 Cookie」那条路：写文件 + bili.setUserCookie 立刻生效。
-        // 在这儿另写一遍落盘逻辑的话，扫完还得重启才有字幕。
-        await api('cookieSet', r.cookie);
-        $('cookieInput').value = r.cookie;
+        // 主进程已经加密保存，明文不返回设置页。
+        $('cookieInput').value = '';
         $('qrMask').classList.remove('show');
         toast('登录成功 ✓ 字幕和收藏夹都能用了');
         syncQrLoginState();
@@ -7614,8 +7616,12 @@ async function syncQrLoginState() {
   const el = $('qrLoginState');
   if (!el) return;
   try {
-    const has = await api('hasCookie');
-    if (!has) {
+    const info = await api('cookieInfo');
+    if (info.error) {
+      el.textContent = info.error;
+      return;
+    }
+    if (!info.hasCookie) {
       el.textContent = '当前未登录。不登录也能听歌，但字幕、自己的收藏夹拿不到。';
       return;
     }
@@ -7869,14 +7875,26 @@ function bindSettings() {
   /* ---- 保存 Cookie ---- */
   $('btnSaveCookie').addEventListener('click', async () => {
     const text = $('cookieInput').value.trim();
+    if (!text) { toast('请先粘贴 Cookie，退出登录请使用「清除登录」'); return; }
     try {
       await api('cookieSet', text);
-      toast(text ? '已保存 ✓ 搜索会更稳定' : '已清空 Cookie');
+      $('cookieInput').value = '';
+      toast('已加密保存 ✓ 搜索会更稳定');
       syncQrLoginState();   // 手填 / 清空之后那行状态也要跟着变
     } catch (err) {
       toast('保存失败：' + err.message);
     }
   });
+  $('btnClearCookie').addEventListener('click', async () => {
+    try {
+      await api('cookieSet', '');
+      $('cookieInput').value = '';
+      stopQrPolling();
+      toast('已清除本机登录');
+      syncQrLoginState();
+    } catch (err) { toast('清除失败：' + err.message); }
+  });
+  $('btnRetryCookie').addEventListener('click', syncQrLoginState);
 
   /* ---- 扫码登录（v2.12.4） ---- */
   $('btnQrLogin').addEventListener('click', openQrLogin);
@@ -8535,9 +8553,8 @@ function bindEvents() {
     const item = e.target.closest('.nav-item');
     if (!item) return;
     currentView = item.dataset.view;
-    // v2.8.0 批次 B：进「本地歌曲」先体检一次（标出被挪走的文件），再画界面。
-    if (currentView === 'local') await checkLocalMissing();
     renderAll();   // 高亮由 renderAll → syncNavHighlight() 统一刷，这里不再手动改 class
+    if (currentView === 'local') refreshLocalStatus();
   });
 
   /* ---- 侧栏底部「下载管理」（v2.8.0）----
@@ -8548,8 +8565,8 @@ function bindEvents() {
     await refreshDownloads();
     // ★ v2.8.0 修订：进下载管理时顺带体检一次（60 秒节流）——
     //   下载页是"文件可能已被外部删掉"最该被看见的地方。
-    await sweepMissingLocal();
     renderAll();
+    sweepMissingLocal().then(() => { if (currentView === 'downloads') rerenderKeepScroll(); });
   });
 
   /* ---- 播放条上的下载按钮（v2.8.0）----
@@ -8913,7 +8930,6 @@ function bindEvents() {
     // ---- v2.9.0：列表的「批量选择」----
     // 我喜欢 / 歌单：点一下进选择模式（再点退出）；详情页那个「批量下载」是另一回事，
     // 它把整个视频的曲目一次排进下载队列（那一页本来就是一个视频的全部曲目，没什么可选）。
-    if (id === 'btnImportMyFolder') { importMyFolder(myFolderState); return; }
     if (id === 'btnRetryFolder') { openMyFolder(myFolderState.id, myFolderState.name, myFolderState.page); return; }
     if (id === 'btnSelectFolder' || id === 'btnSelectFav' || id === 'btnSelectPl' || id === 'btnSelectParsed') { toggleSelPick(); return; }
     if (id === 'btnSelPickAll') { selPickAll(); return; }
@@ -10750,9 +10766,10 @@ async function boot() {
   // ★ v2.8.0 修订：启动时给本地库做一次失联体检 —— 用户在资源管理器里删过文件的话，
   //   只更新缺失标记，并让下载状态和磁盘对齐。
   //   force=true：开机这一次不受 60 秒节流限制（上一次会话的时间戳早就过期了）。
-  await sweepMissingLocal(true);
   // 4) 画界面
   renderAll();
+  // 首屏先展示已保存的数据，慢盘检查分批运行，完成后更新相关页面。
+  refreshLocalStatus();
 
   // 4.2) mini 模式：上次退出时缩在 mini 里，这次照样缩着。
   //   窗口尺寸主进程已经按存档开好了（见 main.js 的 createWindow），这里只负责

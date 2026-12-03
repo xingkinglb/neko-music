@@ -31,7 +31,8 @@ const USER_AGENT =
 //    没有它，搜索接口会拒绝我们。这里用一张固定的身份证
 //    （实测：固定的反而比每次新申请的更不容易被风控）。
 const BUVID3 = 'A1B2C3D4-E5F6-7890-ABCD-EF1234567890infoc';
-let BASE_COOKIE = `buvid3=${BUVID3}; b_nut=1700000000; buvid4=${BUVID3}`;
+const ANONYMOUS_COOKIE = `buvid3=${BUVID3}; b_nut=1700000000; buvid4=${BUVID3}`;
+let BASE_COOKIE = ANONYMOUS_COOKIE;
 
 /**
  * 让用户填自己的 B 站登录 Cookie（就是其中的 SESSDATA）。
@@ -40,7 +41,7 @@ let BASE_COOKIE = `buvid3=${BUVID3}; b_nut=1700000000; buvid4=${BUVID3}`;
  */
 function setUserCookie(cookieText) {
   const t = String(cookieText || '').trim();
-  if (!t) return;
+  if (!t) { BASE_COOKIE = ANONYMOUS_COOKIE; return; }
 
   // 情况 1：标准写法，里面明确带着 SESSDATA=xxx（可能还粘了别的字段）
   const sess = t.match(/SESSDATA=([^;\s]+)/);
@@ -60,7 +61,7 @@ function setUserCookie(cookieText) {
   }
 
   // 情况 3：其他情况（贴了一堆字段但没有 SESSDATA），原样附加
-  BASE_COOKIE = `${BASE_COOKIE}; ${t}`;
+  BASE_COOKIE = `${ANONYMOUS_COOKIE}; ${t}`;
 }
 
 // 音频流必须带着这个 Referer 才能下载（B 站的防盗链机制）

@@ -39,7 +39,8 @@ contextBridge.exposeInMainWorld('neko', {
   // ---------- 设置 ----------
   // 填写自己的 B 站登录 Cookie（填了能大幅减少"被限流"）
   openArchiveDir: () => ipcRenderer.invoke('store:openDir'),
-  cookieGet: () => ipcRenderer.invoke('cookie:get'),
+  cookieInfo: () => ipcRenderer.invoke('cookie:info'),
+  qrCancel: () => ipcRenderer.send('bili:qrCancel'),
   cookieSet: (text) => ipcRenderer.invoke('cookie:set', text),
 
   // ---------- 外观 ----------

@@ -50,7 +50,7 @@ ipcMain.handle('store:load', () => ({
   }, { bgDir: null }),
 }));
 ipcMain.handle('store:save', (_e, payload) => { savedPayloads.push(payload); return { ok: true, data: true }; });
-ipcMain.handle('cookie:get', () => ({ ok: true, data: '' }));
+ipcMain.handle('cookie:info', () => ({ ok: true, data: {hasCookie:false, encrypted:true} }));
 ipcMain.handle('bili:hasCookie', () => ({ ok: true, data: false }));
 ipcMain.handle('bg:pick', () => ({ ok: true, data: null }));
 ipcMain.handle('queue:load', () => ({ ok: true, data: null }));
